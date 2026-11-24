@@ -21,6 +21,7 @@ public class MasterRuntimeTests
         public readonly TaskCompletionSource AllowConnect = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly List<ProcessDataMessage> Messages = [];
         public readonly List<MasterReport> Reports = [];
+        public readonly List<PortEventMessage> Events = [];
 
         public CloudConnectionState State { get; private set; } = CloudConnectionState.Disconnected;
         public string? LastError => null;
@@ -38,6 +39,13 @@ public class MasterRuntimeTests
         {
             if (State == CloudConnectionState.Connected)
                 lock (Messages) Messages.Add(message);
+            return Task.CompletedTask;
+        }
+
+        public Task SendPortEventAsync(PortEventMessage message, CancellationToken ct)
+        {
+            if (State == CloudConnectionState.Connected)
+                lock (Events) Events.Add(message);
             return Task.CompletedTask;
         }
 
@@ -242,5 +250,29 @@ public class MasterRuntimeTests
         await using var _ = runtime;
         var response = await new MasterCommandHandler(runtime.Session, "1.0.0").HandleAsync("startProcessData", "{}", default);
         Assert.Equal(501, response.Status);
+    }
+
+    [Fact]
+    public async Task PortEvents_ArePushed_OnlyWhileSomeoneWatches()
+    {
+        var (runtime, cloud, _) = await StartConnected();
+        await using var _ = runtime;
+
+        runtime.Session.Events.Add(0, DateTimeOffset.UtcNow, PortEventKind.CommunicationLost);
+        await Task.Delay(200);
+        lock (cloud.Events) Assert.Empty(cloud.Events);
+
+        runtime.StartStreaming(TimeSpan.FromSeconds(60));
+        var ev = runtime.Session.Events.Add(0, DateTimeOffset.UtcNow, PortEventKind.Event, code: 0x8C10, mode: 3, type: 2);
+
+        await Eventually(() => { lock (cloud.Events) return cloud.Events.Count == 1; });
+        var sent = cloud.Events[0];
+        Assert.Equal(ev.Sequence, sent.Sequence);
+        Assert.Equal(0x8C10, sent.Code);
+        Assert.Equal(PortEventKind.Event, sent.Kind);
+        var json = JsonSerializer.Serialize(sent, CloudJson.Options);
+        Assert.Contains("\"messageType\":\"portEvent\"", json);
+        Assert.Contains("\"kind\":\"event\"", json);
+        Assert.Equal(1, runtime.EventsSent);
     }
 }

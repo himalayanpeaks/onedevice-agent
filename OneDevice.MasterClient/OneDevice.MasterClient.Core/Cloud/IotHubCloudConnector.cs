@@ -56,7 +56,13 @@ public sealed class IotHubCloudConnector(CloudConfiguration config, ILogger? log
         }
     }
 
-    public async Task SendProcessDataAsync(ProcessDataMessage message, CancellationToken ct)
+    public Task SendProcessDataAsync(ProcessDataMessage message, CancellationToken ct) =>
+        SendAsync(message, message.MessageType, message.Port, ct);
+
+    public Task SendPortEventAsync(PortEventMessage message, CancellationToken ct) =>
+        SendAsync(message, message.MessageType, message.Port, ct);
+
+    private async Task SendAsync<T>(T message, string messageType, int port, CancellationToken ct)
     {
         if (_client == null || State != CloudConnectionState.Connected) return;
         using var msg = new Message(JsonSerializer.SerializeToUtf8Bytes(message, CloudJson.Options))
@@ -64,8 +70,8 @@ public sealed class IotHubCloudConnector(CloudConfiguration config, ILogger? log
             ContentType = "application/json",
             ContentEncoding = "utf-8"
         };
-        msg.Properties["messageType"] = message.MessageType;
-        msg.Properties["port"] = message.Port.ToString();
+        msg.Properties["messageType"] = messageType;
+        msg.Properties["port"] = port.ToString();
         await _client.SendEventAsync(msg, ct).ConfigureAwait(false);
     }
 

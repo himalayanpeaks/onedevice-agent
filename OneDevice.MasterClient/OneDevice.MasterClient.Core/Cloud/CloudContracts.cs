@@ -36,6 +36,31 @@ public sealed record ProcessDataMessage(
     public int SchemaVersion => 1;
 }
 
+/// <summary>
+///     Telemetry: one port event (IO-Link Event or communication lost / started), pushed as it happens while process
+///     data is streamed. <see cref="Sequence" /> restarts with the agent; the cloud uses it with the timestamp to drop
+///     duplicates of the same event read through getEvents.
+/// </summary>
+public sealed record PortEventMessage(
+    string MasterId,
+    int Port,
+    long Sequence,
+    DateTimeOffset Timestamp,
+    PortEventKind Kind,
+    int Code,
+    int Mode,
+    int Type,
+    int Instance,
+    bool LocalGenerated,
+    uint SensorStatus)
+{
+    public string MessageType => "portEvent";
+    public int SchemaVersion => 1;
+
+    public static PortEventMessage From(string masterId, PortEvent e) => new(masterId, e.Port, e.Sequence, e.Timestamp,
+        e.Kind, e.Code, e.Mode, e.Type, e.Instance, e.LocalGenerated, e.SensorStatus);
+}
+
 /// <summary>Reported state of a master (device twin "reported" properties).</summary>
 public sealed record MasterReport(
     string MasterId,

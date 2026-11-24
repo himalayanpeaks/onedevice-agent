@@ -36,6 +36,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         Telemetry = new TelemetryGate(OnKeepAlive, _time);
         Telemetry.Changed += OnTelemetryChanged;
         Session.ProcessDataChanged += OnProcessData;
+        Session.Events.Added += OnPortEvent;
         Session.StateChanged += (_, _) => Changed?.Invoke(this, EventArgs.Empty);
         Cloud.StateChanged += OnCloudStateChanged;
     }
@@ -139,6 +140,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
             }
 
         Session.ProcessDataChanged -= OnProcessData;
+        Session.Events.Added -= OnPortEvent;
         Telemetry.Dispose();
         await Session.DisposeAsync().ConfigureAwait(false);
         await Cloud.DisposeAsync().ConfigureAwait(false);
@@ -240,6 +242,31 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
     private void OnProcessData(object? sender, ProcessDataSample sample)
     {
         if (Telemetry.IsActive) _ = SendAsync(ToMessage(sample));
+    }
+
+    /// <summary>Number of port events pushed to the cloud.</summary>
+    public long EventsSent => Interlocked.Read(ref _eventsSent);
+
+    private long _eventsSent;
+
+    // Pushed only while someone watches (same lease as process data): the website loads the history with getEvents
+    // when the sensor page opens, so nothing is lost, and an unwatched master uses no messages for events.
+    private void OnPortEvent(object? sender, PortEvent e)
+    {
+        if (!Telemetry.IsActive) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Cloud.SendPortEventAsync(PortEventMessage.From(Session.Configuration.Id.ToString(), e), _stop.Token)
+                    .ConfigureAwait(false);
+                if (Cloud.State == CloudConnectionState.Connected) Interlocked.Increment(ref _eventsSent);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Sending port event #{Sequence} of {Name} failed", e.Sequence, Session.Configuration.Name);
+            }
+        });
     }
 
     private ProcessDataMessage ToMessage(ProcessDataSample sample)
