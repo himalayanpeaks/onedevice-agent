@@ -45,16 +45,22 @@ public sealed class PortEventLog(int capacity = 500)
         }
     }
 
+    /// <summary>An event was recorded (raised outside the lock, on the thread that recorded it).</summary>
+    public event EventHandler<PortEvent>? Added;
+
     public PortEvent Add(int port, DateTimeOffset timestamp, PortEventKind kind, int code = 0, int mode = 0, int type = 0,
         int instance = 0, bool localGenerated = false, uint sensorStatus = 0)
     {
+        PortEvent e;
         lock (_lock)
         {
-            var e = new PortEvent(++_sequence, port, timestamp, kind, code, mode, type, instance, localGenerated, sensorStatus);
+            e = new PortEvent(++_sequence, port, timestamp, kind, code, mode, type, instance, localGenerated, sensorStatus);
             _events.Enqueue(e);
             while (_events.Count > capacity) _events.Dequeue();
-            return e;
         }
+
+        Added?.Invoke(this, e);
+        return e;
     }
 
     /// <summary>Events of a port with a sequence number greater than <paramref name="after" />.</summary>
