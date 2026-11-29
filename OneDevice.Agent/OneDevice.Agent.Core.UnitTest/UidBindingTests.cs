@@ -171,7 +171,9 @@ public class UidBindingTests : IDisposable
     {
         var store = new ConfigurationStore(Path.Combine(_dir, "agent.json"));
         store.Save(new AgentConfiguration { Masters = [MasterA("COM3")] });
-        var runtime = new AgentRuntime(store, NullLoggerFactory.Instance);
+        // Never the real driver in unit tests: it would open the TMG master on this PC's COM3.
+        var runtime = new AgentRuntime(store, NullLoggerFactory.Instance,
+            halFactory: _ => throw new InvalidOperationException("no hardware in tests"));
         runtime.StartAsync().GetAwaiter().GetResult();
 
         var again = MasterA("COM5");

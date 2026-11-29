@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Configuration;
 using OneDevice.Agent.Core.Discovery;
+using OneDevice.Agent.Core.Masters;
 
 namespace OneDevice.Agent.Core.Runtime;
 
@@ -31,7 +32,7 @@ public sealed record RegistrationState(
 }
 
 /// <summary>
-///     "Register this master": reads the master's USB identity, starts a claim on the OneDevice website, waits until
+///     "Register this master" (USB and Ethernet alike): reads the master's UID, starts a claim on the OneDevice website, waits until
 ///     the user confirmed it there and switches the master to DPS with the key it received (stored encrypted).
 /// </summary>
 public sealed class MasterRegistrar(
@@ -40,13 +41,15 @@ public sealed class MasterRegistrar(
     Func<Guid, MasterConfiguration?> findMaster,
     Func<MasterConfiguration, Task> saveMaster,
     ILogger<MasterRegistrar> logger,
-    TimeProvider? time = null) : IDisposable
+    TimeProvider? time = null,
+    INetworkMasterScanner? networkScanner = null) : IDisposable
 {
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _running = new();
     private readonly ConcurrentDictionary<Guid, RegistrationState> _states = new();
     private readonly TimeProvider _time = time ?? TimeProvider.System;
 
     public bool IsAvailable => client.PortalUrl != null;
+
 
     public event EventHandler? Changed;
 
@@ -62,26 +65,17 @@ public sealed class MasterRegistrar(
             return Set(masterId, new RegistrationState(RegistrationPhase.Failed,
                 Message: "The OneDevice website address is not configured (Cloud:PortalUrl)."));
 
-        // A master with a known UID is found by it; otherwise by its COM port.
-        var ports = scanner.Scan();
-        var port = MasterPortResolver.HasUsbIdentity(master)
-            ? ports.FirstOrDefault(p => MasterPortResolver.Matches(p, master.UsbVendorId!, master.UsbProductId!, master.UsbSerialNumber!))
-            : ports.FirstOrDefault(p => string.Equals(p.PortName, master.Connection, StringComparison.OrdinalIgnoreCase));
-        if (port?.UsbVendorId == null || port.UsbProductId == null)
-            return Set(masterId, new RegistrationState(RegistrationPhase.Failed,
-                Message: MasterPortResolver.HasUsbIdentity(master)
-                    ? $"Master {master.UsbSerialNumber} is not plugged in."
-                    : $"No USB master found on {master.Connection}. Is it plugged in?"));
-        if (port.UsbSerialNumber == null)
-            return Set(masterId, new RegistrationState(RegistrationPhase.Failed,
-                Message: $"The device on {master.Connection} reports no USB serial number, so it cannot be registered."));
-
         Set(masterId, new RegistrationState(RegistrationPhase.Starting));
+        var (found, error) = MasterCatalog.Find(master.MasterType)?.IsEthernet == true
+            ? await FindNetworkMasterAsync(master, ct).ConfigureAwait(false)
+            : FindUsbMaster(master);
+        if (found == null) return Set(masterId, new RegistrationState(RegistrationPhase.Failed, Message: error));
+        var (uid, connection) = found.Value;
+
         ClaimTicket ticket;
         try
         {
-            ticket = await client.StartAsync(port.UsbVendorId, port.UsbProductId, port.UsbSerialNumber, master.MasterType, ct)
-                .ConfigureAwait(false);
+            ticket = await client.StartAsync(uid, master.MasterType, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -90,13 +84,58 @@ public sealed class MasterRegistrar(
                 Message: $"Cannot reach the OneDevice website: {ex.Message}"));
         }
 
-        logger.LogInformation("Registration of {Name} (serial {Serial}) started: code {Code}", master.Name,
-            port.UsbSerialNumber, ticket.Code);
+        logger.LogInformation("Registration of {Name} ({MasterId}) started: code {Code}", master.Name, uid.ToMasterId(),
+            ticket.Code);
         var cts = new CancellationTokenSource();
         _running[masterId] = cts;
         var waiting = Set(masterId, new RegistrationState(RegistrationPhase.WaitingForUser, ticket.ClaimUrl, ticket.Code, ticket.ExpiresAt));
-        _ = Task.Run(() => WaitForApprovalAsync(masterId, ticket, port, cts.Token));
+        _ = Task.Run(() => WaitForApprovalAsync(masterId, ticket, uid, connection, cts.Token));
         return waiting;
+    }
+
+    /// <summary>The USB master's UID and COM port: by its UID when known, otherwise by the configured COM port.</summary>
+    private ((MasterUid Uid, string Connection)? Found, string? Error) FindUsbMaster(MasterConfiguration master)
+    {
+        var ports = scanner.Scan();
+        var port = MasterPortResolver.HasUsbIdentity(master)
+            ? ports.FirstOrDefault(p => MasterPortResolver.Matches(p, master.UsbVendorId!, master.UsbProductId!, master.UsbSerialNumber!))
+            : ports.FirstOrDefault(p => string.Equals(p.PortName, master.Connection, StringComparison.OrdinalIgnoreCase));
+        if (port?.UsbVendorId == null || port.UsbProductId == null)
+            return (null, MasterPortResolver.HasUsbIdentity(master)
+                ? $"Master {master.UsbSerialNumber} is not plugged in."
+                : $"No USB master found on {master.Connection}. Is it plugged in?");
+        if (port.UsbSerialNumber == null)
+            return (null, $"The device on {master.Connection} reports no USB serial number, so it cannot be registered.");
+        return ((new MasterUid(MasterConnectionKind.Usb, port.UsbVendorId, port.UsbProductId, port.UsbSerialNumber),
+            port.PortName), null);
+    }
+
+    /// <summary>The Ethernet master's UID, read from the master at the configured address.</summary>
+    private async Task<((MasterUid Uid, string Connection)? Found, string? Error)> FindNetworkMasterAsync(
+        MasterConfiguration master, CancellationToken ct)
+    {
+        if (networkScanner == null) return (null, "Ethernet masters cannot be registered by this agent.");
+        NetworkMasterInfo? info;
+        try
+        {
+            info = await networkScanner.IdentifyAsync(master.Connection, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Identifying {Name} at {Address} failed", master.Name, master.Connection);
+            info = null;
+        }
+
+        if (info == null)
+            return (null, $"No master answers at {master.Connection}. Is it switched on and connected to this PC?");
+        if (!string.IsNullOrEmpty(master.NetworkSerialNumber) &&
+            !string.Equals(info.SerialNumber, master.NetworkSerialNumber, StringComparison.OrdinalIgnoreCase))
+            return (null, $"Another master (serial {info.SerialNumber ?? "unknown"}) answers at {master.Connection}, " +
+                          $"not master {master.NetworkSerialNumber}.");
+        if (info.Uid is not { } uid)
+            return (null, $"The master at {master.Connection} does not report its vendor id, product code and serial " +
+                          "number (EtherNet/IP and OPC UA), so it cannot be registered.");
+        return ((uid, master.Connection), null);
     }
 
     public void Cancel(Guid masterId)
@@ -116,7 +155,8 @@ public sealed class MasterRegistrar(
         foreach (var id in _running.Keys) Cancel(id);
     }
 
-    private async Task WaitForApprovalAsync(Guid masterId, ClaimTicket ticket, SerialPortInfo port, CancellationToken ct)
+    private async Task WaitForApprovalAsync(Guid masterId, ClaimTicket ticket, MasterUid uid, string connection,
+        CancellationToken ct)
     {
         var interval = TimeSpan.FromSeconds(Math.Clamp(ticket.PollIntervalSeconds, 1, 30));
         try
@@ -143,7 +183,7 @@ public sealed class MasterRegistrar(
                     case ClaimPollStatus.Pending:
                         continue;
                     case ClaimPollStatus.Approved when result.Dps != null:
-                        await ApplyAsync(masterId, result.Dps, port).ConfigureAwait(false);
+                        await ApplyAsync(masterId, result.Dps, uid, connection).ConfigureAwait(false);
                         return;
                     case ClaimPollStatus.Rejected:
                         Finish(masterId, RegistrationPhase.Failed,
@@ -165,7 +205,7 @@ public sealed class MasterRegistrar(
         }
     }
 
-    private async Task ApplyAsync(Guid masterId, DpsCredentials dps, SerialPortInfo port)
+    private async Task ApplyAsync(Guid masterId, DpsCredentials dps, MasterUid uid, string connection)
     {
         var current = findMaster(masterId);
         if (current == null)
@@ -176,11 +216,20 @@ public sealed class MasterRegistrar(
 
         // Edit a copy: the runtime restarts the master with the new cloud settings.
         var master = JsonSerializer.Deserialize<MasterConfiguration>(JsonSerializer.Serialize(current))!;
-        // From now on the agent finds this master by its UID, never just by the COM port.
-        master.Connection = port.PortName;
-        master.UsbVendorId = port.UsbVendorId;
-        master.UsbProductId = port.UsbProductId;
-        master.UsbSerialNumber = port.UsbSerialNumber;
+        // From now on the agent finds this master by its UID, never just by the COM port or IP address.
+        master.Connection = connection;
+        if (uid.Kind == MasterConnectionKind.Ethernet)
+        {
+            master.NetworkVendorId = uid.VendorId;
+            master.NetworkProductId = uid.ProductId;
+            master.NetworkSerialNumber = uid.SerialNumber;
+        }
+        else
+        {
+            master.UsbVendorId = uid.VendorId;
+            master.UsbProductId = uid.ProductId;
+            master.UsbSerialNumber = uid.SerialNumber;
+        }
         master.Cloud = new CloudConfiguration
         {
             Mode = CloudMode.Dps,

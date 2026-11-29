@@ -10,7 +10,7 @@
 @if (Runtime.Configuration.Masters.Count == 0)
 {
     <div class="alert alert-info">
-        No master configured yet. Connect your IO-Link master by USB, then
+        No master configured yet. Connect your IO-Link master by USB or to this PC's network, then
         <a href="masters/new">add it here</a>.
     </div>
 }
@@ -23,7 +23,7 @@
     <div class="card mb-4">
         <div class="card-header d-flex align-items-center gap-2 flex-wrap">
             <strong>@master.Name</strong>
-            <span class="text-muted">@(type?.DisplayName ?? master.MasterType) on @master.Connection@(master.UsbSerialNumber is { } sn ? $" · S/N {sn}" : "")</span>
+            <span class="text-muted">@(type?.DisplayName ?? master.MasterType) on @master.Connection@((master.UsbSerialNumber ?? master.NetworkSerialNumber) is { } sn ? $" · S/N {sn}" : "")</span>
             <span class="ms-auto"></span>
             @if (!master.Enabled)
             {

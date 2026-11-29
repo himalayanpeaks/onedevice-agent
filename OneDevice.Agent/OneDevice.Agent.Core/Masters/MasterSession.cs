@@ -51,8 +51,8 @@ public sealed class MasterSession : IAsyncDisposable
     private CancellationTokenSource? _monitorCts;
     private Task? _monitor;
 
-    /// <summary>How often the communication state of the ports is read (IOL_GetSensorStatus).</summary>
-    public static readonly TimeSpan MonitorInterval = TimeSpan.FromMilliseconds(200);
+    /// <summary>How often the communication state of the ports is read (IOL_GetSensorStatus) on a USB master.</summary>
+    public static readonly TimeSpan MonitorInterval = MasterCatalog.TmgUsbV2.StatusPollInterval;
 
     public MasterSession(MasterConfiguration configuration, MasterTypeInfo type, IMasterHAL hal,
         ILogger? logger = null, TimeProvider? time = null)
@@ -127,7 +127,7 @@ public sealed class MasterSession : IAsyncDisposable
         try
         {
             if (IsConnected) return true;
-            var result = await Task.Run(() => _hal.Open(Configuration.Connection, new ComportValidator()), ct)
+            var result = await Task.Run(() => _hal.Open(Configuration.Connection, Type.CreateConnectionValidator()), ct)
                 .ConfigureAwait(false);
             IsConnected = result == OneDevice.Module.Definition.ConnectionError.NoError;
             LastError = IsConnected ? null : $"Cannot open {Type.DisplayName} on {Configuration.Connection}: {result}";
@@ -193,7 +193,14 @@ public sealed class MasterSession : IAsyncDisposable
             return await Task.Run(() =>
             {
                 SelectPort(port);
-                return Read(index, subindex);
+                try
+                {
+                    return Read(index, subindex);
+                }
+                finally
+                {
+                    RestoreStreamingPort();
+                }
             }, ct).ConfigureAwait(false);
         }
         finally
@@ -216,6 +223,7 @@ public sealed class MasterSession : IAsyncDisposable
             {
                 SelectPort(port);
                 var status = _hal.WriteRecord(index, subindex, data, out var errorCode, out var additionalCode);
+                RestoreStreamingPort();
                 var ok = status == t_eInternal_Return_Codes.RETURN_OK && errorCode == 0;
                 _logger.LogInformation("Write port {Port} index {Index}.{Subindex} ({Length} bytes): {Status}",
                     port, index, subindex, data.Length, ok ? "OK" : $"{status} 0x{errorCode:X2}{additionalCode:X2}");
@@ -248,7 +256,14 @@ public sealed class MasterSession : IAsyncDisposable
             var status = await Task.Run(() =>
             {
                 SelectPort(port);
-                return SwitchToIoLink(port);
+                try
+                {
+                    return SwitchToIoLink(port);
+                }
+                finally
+                {
+                    RestoreStreamingPort();
+                }
             }, ct).ConfigureAwait(false);
             var ok = status == t_eInternal_Return_Codes.RETURN_OK;
             _logger.LogInformation("Port {Port}: master Data Storage {State}: {Status}", port,
@@ -275,7 +290,9 @@ public sealed class MasterSession : IAsyncDisposable
                 _hal.StopProcessDataAnnouncer();
                 try
                 {
-                    _hal.DisconnectSensorFromMaster();
+                    // An Ethernet master keeps its port configuration and may be shared with a PLC: leave its ports
+                    // in IO-Link mode instead of switching them to digital input.
+                    if (!Type.IsEthernet) _hal.DisconnectSensorFromMaster();
                 }
                 catch (Exception ex)
                 {
@@ -371,6 +388,14 @@ public sealed class MasterSession : IAsyncDisposable
         if (_hal.SensorPortNumber != port) _hal.SensorPortNumber = port;
     }
 
+    /// <summary>
+    ///     Back to the streamed port after reading another one: the HAL polls the process data of the selected port.
+    /// </summary>
+    private void RestoreStreamingPort()
+    {
+        if (_streamingPort is { } port) SelectPort(port);
+    }
+
     private void EnsureConnected()
     {
         if (!IsConnected) throw new InvalidOperationException("Master not connected");
@@ -393,6 +418,13 @@ public sealed class MasterSession : IAsyncDisposable
         }
 
         if (!e.ProcessDataChanged || e.ProcessData is not { Length: > 0 } || _streamingPort is not { } port) return;
+        // Multi-port masters: the communication monitor selects the other ports in turn, and the HAL then polls (and
+        // reports) their process data. Only the streamed port's data is process data of the stream.
+        if (Type.PortCount > 1 && e.ChannelNumber != port) return;
+        // After such a port switch the HAL reports the streamed port's unchanged data again: not a change.
+        if (Volatile.Read(ref _latest) is { } previous && previous.Port == port && previous.IsValid == e.IsProcessDataValid &&
+            previous.Data.AsSpan().SequenceEqual(e.ProcessData))
+            return;
         var sample = new ProcessDataSample(port, (byte[])e.ProcessData.Clone(), e.IsProcessDataValid,
             new DateTimeOffset(e.TimeStamp.ToUniversalTime(), TimeSpan.Zero));
         Volatile.Write(ref _latest, sample);
@@ -412,7 +444,7 @@ public sealed class MasterSession : IAsyncDisposable
             {
                 try
                 {
-                    await Task.Delay(MonitorInterval, _time, ct).ConfigureAwait(false);
+                    await Task.Delay(Type.StatusPollInterval, _time, ct).ConfigureAwait(false);
                     await PollCommunicationAsync(ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -501,6 +533,7 @@ public sealed class MasterSession : IAsyncDisposable
         }
         finally
         {
+            if (IsConnected) RestoreStreamingPort();
             _gate.Release();
         }
 

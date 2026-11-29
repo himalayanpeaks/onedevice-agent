@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using OneDevice.Agent.Core.Configuration;
+using OneDevice.Agent.Core.Masters;
 
 namespace OneDevice.Agent.Core.Discovery;
 
@@ -50,17 +51,25 @@ public static partial class MasterPortResolver
     }
 
     /// <summary>
-    ///     Fills the USB identity of a registered master from its DPS registration id (configurations saved before the
-    ///     identity was stored). Returns true when something was filled in.
+    ///     Fills the UID of a registered master from its DPS registration id (configurations saved before the identity
+    ///     was stored). Returns true when something was filled in.
     /// </summary>
     public static bool BackfillFromRegistration(MasterConfiguration master)
     {
-        if (HasUsbIdentity(master) || master.Cloud.Mode != CloudMode.Dps ||
-            !TryParseMasterId(master.Cloud.DpsRegistrationId, out var vid, out var pid, out var serial))
+        if (MasterUid.Of(master) != null || master.Cloud.Mode != CloudMode.Dps ||
+            MasterUid.Parse(master.Cloud.DpsRegistrationId) is not { } uid)
             return false;
-        master.UsbVendorId = vid;
-        master.UsbProductId = pid;
-        master.UsbSerialNumber = serial;
+        if (uid.Kind == MasterConnectionKind.Ethernet)
+        {
+            if (MasterCatalog.Find(master.MasterType)?.IsEthernet != true) return false;
+            master.NetworkVendorId = uid.VendorId;
+            master.NetworkProductId = uid.ProductId;
+            master.NetworkSerialNumber ??= uid.SerialNumber;
+            return true;
+        }
+        master.UsbVendorId = uid.VendorId;
+        master.UsbProductId = uid.ProductId;
+        master.UsbSerialNumber = uid.SerialNumber;
         return true;
     }
 
@@ -70,15 +79,14 @@ public static partial class MasterPortResolver
     /// </summary>
     public static string? CheckRegistrationMatches(MasterConfiguration master)
     {
-        if (master.Cloud.Mode != CloudMode.Dps || !HasUsbIdentity(master) ||
-            !TryParseMasterId(master.Cloud.DpsRegistrationId, out var vid, out var pid, out var serial))
+        if (master.Cloud.Mode != CloudMode.Dps || MasterUid.Of(master) is not { } uid ||
+            MasterUid.Parse(master.Cloud.DpsRegistrationId) is not { } registered)
             return null;
-        return string.Equals(vid, master.UsbVendorId, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(pid, master.UsbProductId, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(serial, master.UsbSerialNumber, StringComparison.OrdinalIgnoreCase)
+        return uid.SameAs(registered)
             ? null
-            : $"This master is registered as {master.Cloud.DpsRegistrationId}, but the selected port has master " +
-              $"{master.UsbSerialNumber}. Add and register that master separately.";
+            : $"This master is registered as {master.Cloud.DpsRegistrationId}, but the selected " +
+              $"{(uid.Kind == MasterConnectionKind.Ethernet ? "address" : "port")} has master {uid.SerialNumber}. " +
+              "Add and register that master separately.";
     }
 
     [GeneratedRegex("^usb-(?<vid>[0-9a-f]{4})-(?<pid>[0-9a-f]{4})-(?<serial>[a-z0-9._-]{1,64})$", RegexOptions.IgnoreCase)]

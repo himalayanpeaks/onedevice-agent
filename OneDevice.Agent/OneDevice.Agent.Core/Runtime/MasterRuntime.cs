@@ -19,15 +19,25 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
     private Task? _loop;
 
     private readonly ISerialPortScanner? _scanner;
+    private readonly INetworkMasterScanner? _networkScanner;
+    private DateTimeOffset _nextNetworkSearch = DateTimeOffset.MinValue;
+
+    /// <summary>A missing Ethernet master is searched on the network at most this often (a search probes ~250 hosts).</summary>
+    internal static readonly TimeSpan NetworkSearchInterval = TimeSpan.FromMinutes(5);
 
     /// <param name="scanner">
     ///     Finds a master with a USB identity on whatever COM port it has now. Without a scanner the configured port
     ///     is used as is.
     /// </param>
+    /// <param name="networkScanner">
+    ///     Checks that the Ethernet master at the configured address is this master (by serial number) and looks for it
+    ///     when it moved to another address. Without one the configured address is used as is.
+    /// </param>
     public MasterRuntime(MasterSession session, ICloudConnector cloud, string agentVersion, ILogger logger,
-        TimeProvider? time = null, ISerialPortScanner? scanner = null)
+        TimeProvider? time = null, ISerialPortScanner? scanner = null, INetworkMasterScanner? networkScanner = null)
     {
         _scanner = scanner;
+        _networkScanner = networkScanner;
         Session = session;
         Cloud = cloud;
         _agentVersion = agentVersion;
@@ -155,7 +165,8 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         {
             try
             {
-                if (!Session.IsConnected && FindPort() && await Session.ConnectAsync(ct).ConfigureAwait(false))
+                if (!Session.IsConnected && await FindMasterAsync(ct).ConfigureAwait(false) &&
+                    await Session.ConnectAsync(ct).ConfigureAwait(false))
                 {
                     await Session.ProbePortsAsync(ct).ConfigureAwait(false);
                     await ReportAsync(ct).ConfigureAwait(false);
@@ -187,6 +198,66 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
                 break;
             }
         }
+    }
+
+    private Task<bool> FindMasterAsync(CancellationToken ct) =>
+        Session.Type.IsEthernet ? FindNetworkMasterAsync(ct) : Task.FromResult(FindPort());
+
+    /// <summary>
+    ///     Ethernet master with a known serial number: checks that the device at the configured address is this master,
+    ///     and when nothing answers there, looks for it on the network (DHCP may have given it another address). False
+    ///     when another master answers at the address or this one was not found.
+    /// </summary>
+    internal async Task<bool> FindNetworkMasterAsync(CancellationToken ct)
+    {
+        var master = Session.Configuration;
+        var serial = master.NetworkSerialNumber;
+        if (_networkScanner == null || string.IsNullOrEmpty(serial)) return true;
+
+        var here = await _networkScanner.IdentifyAsync(master.Connection, ct).ConfigureAwait(false);
+        if (here != null)
+        {
+            if (string.Equals(here.SerialNumber, serial, StringComparison.OrdinalIgnoreCase)) return true;
+            Session.ReportUnavailable($"Another master (serial {here.SerialNumber ?? "unknown"}) answers at " +
+                                      $"{master.Connection}, not master {serial}.");
+            return false;
+        }
+
+        var now = _time.GetUtcNow();
+        if (now < _nextNetworkSearch)
+        {
+            Session.ReportUnavailable($"Master {serial} does not answer at {master.Connection}.");
+            return false;
+        }
+
+        _nextNetworkSearch = now + NetworkSearchInterval;
+        _logger.LogInformation("Master {Name} ({Serial}) does not answer at {Address}; searching the network",
+            master.Name, serial, master.Connection);
+        IReadOnlyList<NetworkMasterInfo> found;
+        try
+        {
+            found = await _networkScanner.ScanAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Master {Name}: network search failed", master.Name);
+            found = [];
+        }
+
+        var moved = found.FirstOrDefault(m => string.Equals(m.SerialNumber, serial, StringComparison.OrdinalIgnoreCase));
+        if (moved == null)
+        {
+            Session.ReportUnavailable($"Master {serial} does not answer at {master.Connection} and was not found " +
+                                      "on the network.");
+            return false;
+        }
+
+        _logger.LogInformation("Master {Name} ({Serial}) is at {Address} now (was {Previous})", master.Name, serial,
+            moved.Address, master.Connection);
+        // Keep an OPC UA port given with the old address.
+        var colon = master.Connection.IndexOf(':');
+        master.Connection = colon > 0 ? moved.Address + master.Connection[colon..] : moved.Address;
+        return true;
     }
 
     /// <summary>

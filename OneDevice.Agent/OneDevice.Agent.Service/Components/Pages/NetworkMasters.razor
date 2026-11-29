@@ -1,0 +1,55 @@
+@page "/network-masters"
+@inject INetworkMasterScanner Scanner
+
+<PageTitle>Network masters – OneDevice</PageTitle>
+
+<h1 class="h3 mb-3">IO-Link masters on the network</h1>
+<button class="btn btn-sm btn-outline-primary mb-3" disabled="@_searching" @onclick="SearchAsync">
+    @(_searching ? "Searching…" : _masters == null ? "Search" : "Search again")
+</button>
+
+@if (_masters is { Count: 0 })
+{
+    <div class="alert alert-warning">
+        No IO-Link master answered in this PC's networks. A master in another subnet (e.g. still on its factory address,
+        cabled directly to the PC) cannot be reached: give the PC an address in the master's subnet.
+    </div>
+}
+else if (_masters != null)
+{
+    <table class="table table-sm">
+        <thead><tr><th>Address</th><th>MAC</th><th>Master</th><th>Serial</th><th>Firmware</th><th>Ports</th><th>Supported</th></tr></thead>
+        <tbody>
+        @foreach (var m in _masters)
+        {
+            <tr class="@(m.MasterType != null ? "table-success" : "")">
+                <td>@m.Address</td>
+                <td>@m.MacAddress</td>
+                <td>@m.Description</td>
+                <td>@m.SerialNumber</td>
+                <td>@m.FirmwareRevision</td>
+                <td>@m.PortCount</td>
+                <td>@(m.MasterType?.DisplayName ?? "no")</td>
+            </tr>
+        }
+        </tbody>
+    </table>
+}
+
+@code {
+    private IReadOnlyList<NetworkMasterInfo>? _masters;
+    private bool _searching;
+
+    private async Task SearchAsync()
+    {
+        _searching = true;
+        try
+        {
+            _masters = await Scanner.ScanAsync();
+        }
+        finally
+        {
+            _searching = false;
+        }
+    }
+}

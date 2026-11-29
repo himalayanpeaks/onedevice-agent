@@ -18,8 +18,9 @@ public sealed class MasterConfiguration
     public string MasterType { get; set; } = "";
 
     /// <summary>
-    ///     Connection of the master to this PC, e.g. "COM3". For a master with a USB identity this is only the port it
-    ///     was last seen on: the agent looks the master up by its serial number before every connection attempt.
+    ///     Connection of the master to this PC: "COM3" for a USB master, the IP address ("192.168.1.10", optionally
+    ///     with the OPC UA port ":4840") for an Ethernet master. For a master with a USB identity this is only the port
+    ///     it was last seen on: the agent looks the master up by its serial number before every connection attempt.
     /// </summary>
     public string Connection { get; set; } = "";
 
@@ -34,6 +35,22 @@ public sealed class MasterConfiguration
     ///     socket. Null for masters without one (then the master is found by <see cref="Connection" /> only).
     /// </summary>
     public string? UsbSerialNumber { get; set; }
+
+    /// <summary>
+    ///     Ethernet masters: serial number the master reports (OPC UA or REST), e.g. "9708-003047": the master's UID.
+    ///     Checked before every connection, so another master that got this master's IP address is never connected in
+    ///     its place.
+    /// </summary>
+    public string? NetworkSerialNumber { get; set; }
+
+    /// <summary>Ethernet masters: EtherNet/IP vendor id (hex), e.g. "0039". Part of the cloud id.</summary>
+    public string? NetworkVendorId { get; set; }
+
+    /// <summary>Ethernet masters: EtherNet/IP product code (hex), e.g. "0176". Part of the cloud id.</summary>
+    public string? NetworkProductId { get; set; }
+
+    /// <summary>Ethernet masters: MAC address when it was seen during the network search ("00-C0-4E-…"). Display only.</summary>
+    public string? MacAddress { get; set; }
 
     /// <summary>Master ports (0-based) the customer uses for sensors.</summary>
     public List<int> SensorPorts { get; set; } = [0];

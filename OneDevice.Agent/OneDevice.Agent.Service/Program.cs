@@ -38,8 +38,10 @@ builder.WebHost.UseUrls(url);
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddSingleton(new ConfigurationStore(configPath));
 builder.Services.AddSingleton<ISerialPortScanner, SerialPortScanner>();
+builder.Services.AddSingleton<INetworkMasterScanner, NetworkMasterScanner>();
 builder.Services.AddSingleton(sp => new AgentRuntime(sp.GetRequiredService<ConfigurationStore>(),
-    sp.GetRequiredService<ILoggerFactory>(), scanner: sp.GetRequiredService<ISerialPortScanner>()));
+    sp.GetRequiredService<ILoggerFactory>(), scanner: sp.GetRequiredService<ISerialPortScanner>(),
+    networkScanner: sp.GetRequiredService<INetworkMasterScanner>()));
 
 // Registration on the OneDevice website ("Register this master").
 var portalUrl = RegistrationClient.ParsePortalUrl(builder.Configuration["Cloud:PortalUrl"]);
@@ -51,7 +53,7 @@ builder.Services.AddSingleton(sp =>
     var runtime = sp.GetRequiredService<AgentRuntime>();
     return new MasterRegistrar(sp.GetRequiredService<IRegistrationClient>(), sp.GetRequiredService<ISerialPortScanner>(),
         id => runtime.Configuration.Masters.FirstOrDefault(m => m.Id == id), m => runtime.SaveMasterAsync(m),
-        sp.GetRequiredService<ILogger<MasterRegistrar>>());
+        sp.GetRequiredService<ILogger<MasterRegistrar>>(), networkScanner: sp.GetRequiredService<INetworkMasterScanner>());
 });
 builder.Services.AddHostedService<AgentHostedService>();
 

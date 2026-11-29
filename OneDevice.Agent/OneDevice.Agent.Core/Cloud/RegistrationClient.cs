@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using OneDevice.Agent.Core.Discovery;
 
 namespace OneDevice.Agent.Core.Cloud;
 
@@ -34,7 +35,7 @@ public interface IRegistrationClient
     /// <summary>OneDevice website, null when not configured (Cloud:PortalUrl).</summary>
     Uri? PortalUrl { get; }
 
-    Task<ClaimTicket> StartAsync(string vendorId, string productId, string serialNumber, string masterType, CancellationToken ct);
+    Task<ClaimTicket> StartAsync(MasterUid uid, string masterType, CancellationToken ct);
     Task<ClaimPollResult> PollAsync(ClaimTicket ticket, CancellationToken ct);
 }
 
@@ -57,12 +58,15 @@ public sealed class RegistrationClient(HttpClient http, Uri? portalUrl) : IRegis
         return uri;
     }
 
-    public async Task<ClaimTicket> StartAsync(string vendorId, string productId, string serialNumber, string masterType,
-        CancellationToken ct)
+    public async Task<ClaimTicket> StartAsync(MasterUid uid, string masterType, CancellationToken ct)
     {
         var secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
         using var response = await http.PostAsJsonAsync(Url("api/claims"),
-            new { vendorId, productId, serialNumber, masterType, agentSecret = secret }, Json, ct).ConfigureAwait(false);
+            new
+            {
+                connection = uid.ConnectionName, vendorId = uid.VendorId, productId = uid.ProductId,
+                serialNumber = uid.SerialNumber, masterType, agentSecret = secret
+            }, Json, ct).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.BadRequest)
         {
             var problem = await response.Content.ReadFromJsonAsync<ErrorBody>(Json, ct).ConfigureAwait(false);

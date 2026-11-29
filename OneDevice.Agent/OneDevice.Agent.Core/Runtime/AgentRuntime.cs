@@ -16,7 +16,8 @@ public sealed class AgentRuntime(
     ILoggerFactory loggerFactory,
     Func<MasterTypeInfo, IMasterHAL>? halFactory = null,
     Func<CloudConfiguration, ICloudConnector>? cloudFactory = null,
-    ISerialPortScanner? scanner = null) : IAsyncDisposable
+    ISerialPortScanner? scanner = null,
+    INetworkMasterScanner? networkScanner = null) : IAsyncDisposable
 {
     private readonly Func<CloudConfiguration, ICloudConnector> _cloudFactory = cloudFactory ?? (c =>
         c.Mode == CloudMode.Offline
@@ -121,7 +122,10 @@ public sealed class AgentRuntime(
         if (string.IsNullOrWhiteSpace(master.Name)) return "Please give the master a name.";
         var type = MasterCatalog.Find(master.MasterType);
         if (type == null) return "Please select the master type.";
-        if (string.IsNullOrWhiteSpace(master.Connection)) return "Please select the COM port.";
+        if (string.IsNullOrWhiteSpace(master.Connection))
+            return type.IsEthernet ? "Please enter the master's IP address." : "Please select the COM port.";
+        if (type.IsEthernet && !type.CreateConnectionValidator().Validate(master.Connection.Trim()))
+            return $"“{master.Connection}” is not an IP address (e.g. 192.168.1.10 or 192.168.1.10:4840).";
         if (master.SensorPorts.Count == 0) return "Please select at least one sensor port.";
         if (master.SensorPorts.Any(p => p < 0 || p >= type.PortCount))
             return $"{type.DisplayName} has port(s) 1..{type.PortCount}.";
@@ -131,6 +135,10 @@ public sealed class AgentRuntime(
         {
             // Masters with a USB identity are told apart by serial number (their COM ports may change);
             // the others by COM port.
+            if (!string.IsNullOrEmpty(master.NetworkSerialNumber) &&
+                string.Equals(other.NetworkSerialNumber, master.NetworkSerialNumber, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(other.MasterType, master.MasterType, StringComparison.OrdinalIgnoreCase))
+                return $"Master {master.NetworkSerialNumber} is already configured as “{other.Name}”.";
             if (MasterPortResolver.HasUsbIdentity(master) && MasterPortResolver.HasUsbIdentity(other))
             {
                 if (string.Equals(other.UsbSerialNumber, master.UsbSerialNumber, StringComparison.OrdinalIgnoreCase) &&
@@ -189,7 +197,7 @@ public sealed class AgentRuntime(
 
         var session = new MasterSession(master, type, hal, loggerFactory.CreateLogger<MasterSession>());
         var runtime = new MasterRuntime(session, _cloudFactory(master.Cloud), AgentVersion,
-            loggerFactory.CreateLogger<MasterRuntime>(), scanner: scanner);
+            loggerFactory.CreateLogger<MasterRuntime>(), scanner: scanner, networkScanner: networkScanner);
         runtime.Changed += (_, _) => RaiseChanged();
         lock (_runtimes) _runtimes[master.Id] = runtime;
         runtime.Start();

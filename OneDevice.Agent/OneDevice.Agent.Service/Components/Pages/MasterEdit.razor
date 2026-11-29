@@ -3,6 +3,7 @@
 @using System.Text.Json
 @inject AgentRuntime Runtime
 @inject ISerialPortScanner Scanner
+@inject INetworkMasterScanner NetworkScanner
 @inject NavigationManager Nav
 
 <PageTitle>@(IsNew ? "Add master" : "Edit master") – OneDevice</PageTitle>
@@ -19,6 +20,69 @@
     <div class="col-lg-6">
         <h2 class="h5">1. Master</h2>
 
+        <div class="btn-group mt-1" role="group" aria-label="Connection">
+            <input type="radio" class="btn-check" name="kind" id="kindUsb" checked="@(_kind == MasterConnectionKind.Usb)"
+                   @onchange="() => SetKind(MasterConnectionKind.Usb)" />
+            <label class="btn btn-outline-primary" for="kindUsb">USB</label>
+            <input type="radio" class="btn-check" name="kind" id="kindEthernet" checked="@(_kind == MasterConnectionKind.Ethernet)"
+                   @onchange="() => SetKind(MasterConnectionKind.Ethernet)" />
+            <label class="btn btn-outline-primary" for="kindEthernet">Ethernet</label>
+        </div>
+
+        @if (_kind == MasterConnectionKind.Ethernet)
+        {
+            <label class="form-label mt-3">IP address</label>
+            <div class="input-group">
+                <input class="form-control" value="@_model.Connection" @onchange="OnAddressChangedAsync"
+                       placeholder="e.g. 192.168.1.10 (OPC UA port optional: 192.168.1.10:4840)" />
+                <button class="btn btn-outline-secondary" disabled="@_searching" @onclick="SearchNetworkAsync">
+                    @(_searching ? "Searching…" : "Search network")
+                </button>
+            </div>
+            @if (_identifying)
+            {
+                <div class="form-text">Asking the master at @_model.Connection who it is…</div>
+            }
+            else if (_model.NetworkSerialNumber != null)
+            {
+                <div class="form-text">
+                    Master serial number <code>@_model.NetworkSerialNumber</code>@(_model.MacAddress != null ? $" (MAC {_model.MacAddress})" : ""):
+                    the agent checks it before every connection and never connects another master in its place.
+                </div>
+            }
+            else if (_addressError != null)
+            {
+                <div class="form-text text-warning">@_addressError</div>
+            }
+
+            @if (_network != null)
+            {
+                <div class="list-group mt-2">
+                    @foreach (var m in _network)
+                    {
+                        var info = m;
+                        <button type="button" class="list-group-item list-group-item-action @(info.Address == HostOfConnection ? "active" : "")"
+                                disabled="@(info.MasterType == null)" @onclick="() => SelectNetworkMaster(info)">
+                            <strong>@info.Address</strong> – @info.Description
+                            @if (info.SerialNumber != null) { <span> · S/N @info.SerialNumber</span> }
+                            @if (info.PortCount != null) { <span> · @info.PortCount ports</span> }
+                            @(info.MasterType != null ? "  ✔" : "  (not supported)")
+                        </button>
+                    }
+                </div>
+                @if (_network.Count == 0)
+                {
+                    <div class="form-text text-warning">
+                        No IO-Link master found in this PC's networks. A master in another subnet (e.g. on its factory
+                        address, cabled directly to the PC) cannot be reached: give the PC an address in the master's
+                        subnet, or enter the master's address above.
+                    </div>
+                }
+            }
+            <div class="form-text">The search asks every device in this PC's subnets for its IO-Link REST identification.</div>
+        }
+        else
+        {
         <label class="form-label mt-2">COM port</label>
         <div class="input-group">
             <select class="form-select" value="@_model.Connection" @onchange="OnPortChanged">
@@ -48,11 +112,12 @@
                 This device reports no USB serial number: it is identified by its COM port only.
             </div>
         }
+        }
 
         <label class="form-label mt-3">Master type</label>
         <select class="form-select" value="@_model.MasterType" @onchange="OnTypeChanged">
             <option value="">– select –</option>
-            @foreach (var t in MasterCatalog.All)
+            @foreach (var t in MasterCatalog.All.Where(t => t.ConnectionKind == _kind))
             {
                 <option value="@t.Key">@t.DisplayName (@t.PortCount port@(t.PortCount == 1 ? "" : "s"))</option>
             }
@@ -162,8 +227,90 @@
     private IReadOnlyList<SerialPortInfo> _ports = [];
     private string? _error;
     private bool _saving, _notFound, _confirmDelete;
+    private MasterConnectionKind _kind = MasterConnectionKind.Usb;
+    private IReadOnlyList<NetworkMasterInfo>? _network;
+    private bool _searching, _identifying;
+    private string? _addressError;
 
     private bool IsNew => Id == null;
+
+    private string? HostOfConnection => _model.Connection.Split(':')[0];
+
+    private void SetKind(MasterConnectionKind kind)
+    {
+        if (_kind == kind) return;
+        _kind = kind;
+        _model.Connection = "";
+        _model.UsbVendorId = _model.UsbProductId = _model.UsbSerialNumber = null;
+        _model.NetworkSerialNumber = _model.NetworkVendorId = _model.NetworkProductId = _model.MacAddress = null;
+        _addressError = null;
+        SetType(MasterCatalog.All.Count(t => t.ConnectionKind == kind) == 1
+            ? MasterCatalog.All.First(t => t.ConnectionKind == kind)
+            : null);
+        if (kind == MasterConnectionKind.Usb) ScanPorts();
+    }
+
+    private async Task SearchNetworkAsync()
+    {
+        _searching = true;
+        try
+        {
+            _network = await NetworkScanner.ScanAsync();
+            // Preselect the only (or first not yet configured) supported master.
+            if (string.IsNullOrWhiteSpace(_model.Connection) &&
+                _network.FirstOrDefault(m => m.MasterType != null && Runtime.Configuration.Masters.All(c =>
+                    !string.Equals(c.NetworkSerialNumber, m.SerialNumber, StringComparison.OrdinalIgnoreCase))) is { } free)
+                SelectNetworkMaster(free);
+        }
+        finally
+        {
+            _searching = false;
+        }
+    }
+
+    private void SelectNetworkMaster(NetworkMasterInfo info)
+    {
+        _model.Connection = info.Address;
+        SetNetworkIdentity(info);
+        _addressError = null;
+        if (info.MasterType != null) SetType(info.MasterType);
+    }
+
+    private void SetNetworkIdentity(NetworkMasterInfo info)
+    {
+        _model.NetworkSerialNumber = info.SerialNumber;
+        _model.NetworkVendorId = info.VendorId;
+        _model.NetworkProductId = info.ProductId;
+        _model.MacAddress = info.MacAddress;
+    }
+
+    // An address typed by hand: ask the device who it is, so its serial number is known (and checked) from now on.
+    private async Task OnAddressChangedAsync(ChangeEventArgs e)
+    {
+        _model.Connection = e.Value?.ToString()?.Trim() ?? "";
+        _model.NetworkSerialNumber = _model.NetworkVendorId = _model.NetworkProductId = _model.MacAddress = null;
+        _addressError = null;
+        if (_model.Connection.Length == 0) return;
+        _identifying = true;
+        try
+        {
+            var info = await NetworkScanner.IdentifyAsync(_model.Connection);
+            if (info == null)
+                _addressError = $"No IO-Link master answers at {_model.Connection} right now. You can still save it; " +
+                                "the agent then connects without checking the master's serial number.";
+            else if (info.MasterType == null)
+                _addressError = $"{info.Description} at {_model.Connection} is not a supported master.";
+            else
+            {
+                SetNetworkIdentity(info);
+                SetType(info.MasterType);
+            }
+        }
+        finally
+        {
+            _identifying = false;
+        }
+    }
 
     protected override void OnParametersSet()
     {
@@ -171,6 +318,8 @@
         if (IsNew)
         {
             _model = new MasterConfiguration { SensorPorts = [] };
+            _kind = MasterConnectionKind.Usb;
+            _network = null;
             // Preselect the first recognised master that is not configured yet.
             var free = _ports.FirstOrDefault(p => p.MasterType != null &&
                                                   Runtime.Configuration.Masters.All(m => m.Connection != p.PortName));
@@ -183,6 +332,7 @@
             if (existing != null)
                 _model = JsonSerializer.Deserialize<MasterConfiguration>(JsonSerializer.Serialize(existing))!; // edit a copy
             _type = MasterCatalog.Find(_model.MasterType);
+            _kind = _type?.ConnectionKind ?? MasterConnectionKind.Usb;
         }
     }
 
