@@ -84,6 +84,7 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
     // Devices answer a broadcast ListIdentity after a random delay of up to 2 s (EtherNet/IP encapsulation).
     private static readonly TimeSpan ListIdentityWait = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan OpcUaIdentifyTimeout = TimeSpan.FromSeconds(5);
+    private const int OpcUaAttempts = 2;
 
     private readonly HttpClient _http;
     private readonly ILogger _logger;
@@ -120,6 +121,29 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
             identities.Count, swept.Count);
 
         using var gate = new SemaphoreSlim(MaxParallelProbes);
+        var found = new List<NetworkMasterInfo>();
+
+        async Task IdentifyAllAsync(IEnumerable<IPAddress> hosts) =>
+            await Task.WhenAll(hosts.Select(async ip =>
+            {
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    var info = await IdentifyAsync(ip.ToString(), identities.GetValueOrDefault(ip), ct).ConfigureAwait(false);
+                    if (info != null)
+                        lock (found) found.Add(info);
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            })).ConfigureAwait(false);
+
+        // 3. Identify the masters that announced themselves before sweeping: while hundreds of connection attempts to
+        //    absent hosts are pending, Windows holds back new connections (also to the masters) for seconds, and the
+        //    OPC UA identification would time out.
+        await IdentifyAllAsync(candidates).ConfigureAwait(false);
+
         var open = new List<IPAddress>();
         await Task.WhenAll(swept.Select(async ip =>
         {
@@ -135,24 +159,9 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
                 gate.Release();
             }
         })).ConfigureAwait(false);
-        candidates.UnionWith(open);
 
-        // 3. Identify every candidate.
-        var found = new List<NetworkMasterInfo>();
-        await Task.WhenAll(candidates.Select(async ip =>
-        {
-            await gate.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                var info = await IdentifyAsync(ip.ToString(), identities.GetValueOrDefault(ip), ct).ConfigureAwait(false);
-                if (info != null)
-                    lock (found) found.Add(info);
-            }
-            finally
-            {
-                gate.Release();
-            }
-        })).ConfigureAwait(false);
+        // 4. Identify the hosts the sweep found (their ports answered, so the sweep is over for them).
+        await IdentifyAllAsync(open).ConfigureAwait(false);
 
         // MAC addresses are known now: the probes filled the neighbour table.
         var macs = ReadNeighbours();
@@ -184,8 +193,12 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
         var opcUaPort = int.Parse(opcUaAddress[(opcUaAddress.LastIndexOf(':') + 1)..]);
         // Generous timeout: the first connection after a quiet period waits for the address resolution (ARP), and
         // Windows repeats a lost connection request only after 3 s.
-        if (await IsPortOpenAsync(IPAddress.Parse(host), opcUaPort, ct, IdentifyConnectTimeout).ConfigureAwait(false))
+        // Two attempts: right after a scan the first connection to a master can get no answer for seconds (seen on a
+        // directly cabled master); the master then counted as "EtherNet/IP only", without serial number and type.
+        for (var attempt = 1; attempt <= OpcUaAttempts; attempt++)
         {
+            if (!await IsPortOpenAsync(IPAddress.Parse(host), opcUaPort, ct, IdentifyConnectTimeout).ConfigureAwait(false))
+                continue;
             await _opcUaGate.WaitAsync(ct).ConfigureAwait(false);
             ComtrolMasterIdentity? opcUa;
             try
@@ -197,6 +210,8 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
                 _opcUaGate.Release();
             }
             if (opcUa != null) return FromOpcUa(host, opcUa, eip, mac);
+            if (attempt < OpcUaAttempts)
+                _logger.LogInformation("{Address} did not answer over OPC UA, asking again", opcUaAddress);
         }
 
         var identification = await GetJsonAsync($"http://{host}:{RestPort}/iolink/v1/masters/1/identification", ct)

@@ -2,16 +2,89 @@
 @implements IDisposable
 @inject AgentRuntime Runtime
 @inject MasterRegistrar Registrar
+@inject MasterDiscovery Discovery
 
 <PageTitle>Masters – OneDevice</PageTitle>
 
-<h1 class="h3 mb-3">Masters</h1>
+<div class="d-flex align-items-center gap-2 mb-3 flex-wrap">
+    <h1 class="h3 mb-0">Masters</h1>
+    <span class="ms-auto"></span>
+    @if (Discovery.ScannedAt is { } scannedAt && !Discovery.IsScanning)
+    {
+        <span class="text-muted small">last scan @scannedAt.ToString("HH:mm:ss")</span>
+    }
+    <button class="btn btn-primary" disabled="@Discovery.IsScanning" @onclick="ScanAsync">
+        @(Discovery.IsScanning ? "Scanning for masters…" : "Scan for masters")
+    </button>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header"><strong>Masters connected to this PC</strong>
+        <span class="text-muted small">· USB (@string.Join(", ", MasterCatalog.All.Where(t => !t.IsEthernet).Select(t => t.DisplayName)))
+            and network (@string.Join(", ", MasterCatalog.All.Where(t => t.IsEthernet).Select(t => t.DisplayName)))</span>
+    </div>
+    <div class="card-body">
+        @if (Discovery.LastError is { } scanError)
+        {
+            <div class="alert alert-warning py-2">@scanError</div>
+        }
+        @if (Discovery.Found == null)
+        {
+            <div class="text-muted">@(Discovery.IsScanning ? "Looking for USB and network masters…" : "Not scanned yet.")</div>
+        }
+        else if (Discovery.Found.Count == 0)
+        {
+            <div class="text-muted">
+                No master found. Plug a USB master into this PC, or connect an Ethernet master to this PC's network
+                (a master in another subnet cannot be reached: give the PC an address in the master's subnet), then scan again.
+            </div>
+        }
+        else
+        {
+            <table class="table table-sm align-middle mb-0">
+                <thead>
+                <tr><th>Connection</th><th>Master</th><th>Serial</th><th>Ports</th><th>Firmware</th><th></th></tr>
+                </thead>
+                <tbody>
+                @foreach (var found in Discovery.Found)
+                {
+                    var configured = found.ConfiguredAs(Runtime.Configuration.Masters);
+                    <tr class="@(configured != null ? "" : found.IsSupported ? "table-success" : "text-muted")">
+                        <td>
+                            <span class="badge text-bg-light border">@(found.Kind == MasterConnectionKind.Usb ? "USB" : "Ethernet")</span>
+                            @found.Connection
+                            @if (found.MacAddress != null) { <div class="small text-muted">MAC @found.MacAddress</div> }
+                        </td>
+                        <td>
+                            <div>@found.Description</div>
+                            <div class="small text-muted">@(found.MasterType?.DisplayName ?? "not supported by this agent")</div>
+                        </td>
+                        <td>@found.SerialNumber</td>
+                        <td>@found.PortCount</td>
+                        <td>@found.FirmwareRevision</td>
+                        <td class="text-end">
+                            @if (configured != null)
+                            {
+                                <span class="text-muted small me-2">configured as</span>
+                                <a href="masters/@configured.Id">@configured.Name</a>
+                            }
+                            else if (found.IsSupported)
+                            {
+                                <a class="btn btn-sm btn-success" href="@AddUrl(found)">Add</a>
+                            }
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+    </div>
+</div>
 
 @if (Runtime.Configuration.Masters.Count == 0)
 {
     <div class="alert alert-info">
-        No master configured yet. Connect your IO-Link master by USB or to this PC's network, then
-        <a href="masters/new">add it here</a>.
+        No master configured yet. Add one of the masters found above, or <a href="masters/new">enter it by hand</a>.
     </div>
 }
 
@@ -110,9 +183,20 @@
     {
         Runtime.Changed += OnChanged;
         Registrar.Changed += OnChanged;
+        Discovery.Changed += OnChanged;
+        // First visit: look for masters right away; later visits show the last result until "Scan for masters".
+        if (Discovery.Found == null && !Discovery.IsScanning) _ = Discovery.ScanAsync();
         // Process data changes often: refresh once per second instead of on every sample.
         _refresh = new Timer(_ => InvokeAsync(StateHasChanged), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
     }
+
+    private Task ScanAsync() => Discovery.ScanAsync();
+
+    /// <summary>"Add master" with this master's port or address already filled in.</summary>
+    private static string AddUrl(FoundMaster found) =>
+        found.Kind == MasterConnectionKind.Usb
+            ? $"masters/new?port={Uri.EscapeDataString(found.Connection)}"
+            : $"masters/new?address={Uri.EscapeDataString(found.Connection)}";
 
     private async Task RescanAsync(Guid id)
     {
@@ -134,6 +218,7 @@
     {
         Runtime.Changed -= OnChanged;
         Registrar.Changed -= OnChanged;
+        Discovery.Changed -= OnChanged;
         _refresh?.Dispose();
     }
 }

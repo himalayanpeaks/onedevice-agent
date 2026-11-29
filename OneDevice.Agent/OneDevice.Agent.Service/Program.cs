@@ -39,6 +39,7 @@ builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddSingleton(new ConfigurationStore(configPath));
 builder.Services.AddSingleton<ISerialPortScanner, SerialPortScanner>();
 builder.Services.AddSingleton<INetworkMasterScanner, NetworkMasterScanner>();
+builder.Services.AddSingleton<MasterDiscovery>(); // "Scan for masters" on the home page: USB and network
 builder.Services.AddSingleton(sp => new AgentRuntime(sp.GetRequiredService<ConfigurationStore>(),
     sp.GetRequiredService<ILoggerFactory>(), scanner: sp.GetRequiredService<ISerialPortScanner>(),
     networkScanner: sp.GetRequiredService<INetworkMasterScanner>()));

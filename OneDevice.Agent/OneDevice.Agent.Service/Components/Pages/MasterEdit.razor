@@ -4,6 +4,8 @@
 @inject AgentRuntime Runtime
 @inject ISerialPortScanner Scanner
 @inject INetworkMasterScanner NetworkScanner
+@inject MasterDiscovery Discovery
+@inject MasterRegistrar Registrar
 @inject NavigationManager Nav
 
 <PageTitle>@(IsNew ? "Add master" : "Edit master") – OneDevice</PageTitle>
@@ -155,29 +157,56 @@
 
     <div class="col-lg-6">
         <h2 class="h5">2. Cloud</h2>
-        @foreach (var mode in Enum.GetValues<CloudMode>())
+        <div class="form-check">
+            <input class="form-check-input" type="radio" name="cloud" id="cloudOffline" checked="@(_cloud == CloudChoice.Offline)"
+                   @onchange="() => SetCloud(CloudChoice.Offline)" />
+            <label class="form-check-label" for="cloudOffline">Offline (local only)</label>
+        </div>
+        <div class="form-check">
+            <input class="form-check-input" type="radio" name="cloud" id="cloudOneDevice" checked="@(_cloud == CloudChoice.OneDevice)"
+                   disabled="@(!Registrar.IsAvailable && !IsRegisteredWithOneDevice)" @onchange="() => SetCloud(CloudChoice.OneDevice)" />
+            <label class="form-check-label" for="cloudOneDevice">OneDevice cloud – register this master</label>
+        </div>
+        <div class="form-check">
+            <input class="form-check-input" type="radio" name="cloud" id="cloudOwnHub" checked="@(_cloud == CloudChoice.OwnIotHub)"
+                   @onchange="() => SetCloud(CloudChoice.OwnIotHub)" />
+            <label class="form-check-label" for="cloudOwnHub">Your own Azure IoT Hub – device connection string</label>
+        </div>
+        <div class="form-check">
+            <input class="form-check-input" type="radio" name="cloud" id="cloudOwnDps" checked="@(_cloud == CloudChoice.OwnDps)"
+                   @onchange="() => SetCloud(CloudChoice.OwnDps)" />
+            <label class="form-check-label" for="cloudOwnDps">Your own Azure Device Provisioning Service (DPS)</label>
+        </div>
+
+        @if (_cloud == CloudChoice.OneDevice)
         {
-            <div class="form-check">
-                <input class="form-check-input" type="radio" name="cloudMode" id="mode@mode" checked="@(_model.Cloud.Mode == mode)"
-                       @onchange="() => _model.Cloud.Mode = mode" />
-                <label class="form-check-label" for="mode@mode">
-                    @(mode switch
-                    {
-                        CloudMode.Offline => "Offline (local only)",
-                        CloudMode.ConnectionString => "Azure IoT Hub – device connection string",
-                        _ => "Azure Device Provisioning Service (DPS)"
-                    })
-                </label>
+            <div class="form-text mt-2">
+                @if (IsRegisteredWithOneDevice)
+                {
+                    <span>Registered with OneDevice as <code>@_model.Cloud.DpsRegistrationId</code>.</span>
+                }
+                else if (!Registrar.IsAvailable)
+                {
+                    <span class="text-warning">The OneDevice website address is not configured (Cloud:PortalUrl).</span>
+                }
+                else
+                {
+                    <span>
+                        After saving, you confirm the master on the OneDevice website with a registration code. OneDevice
+                        then creates the master as an IoT device in its IoT hub and the agent connects to it. Until you have
+                        confirmed, the master works offline.
+                    </span>
+                }
             </div>
         }
 
-        @if (_model.Cloud.Mode == CloudMode.ConnectionString)
+        @if (_cloud == CloudChoice.OwnIotHub)
         {
             <label class="form-label mt-3">Device connection string</label>
             <input class="form-control" type="password" autocomplete="off" @bind="_model.Cloud.DeviceConnectionString"
                    placeholder="HostName=…;DeviceId=…;SharedAccessKey=…" />
         }
-        else if (_model.Cloud.Mode == CloudMode.Dps)
+        else if (_cloud == CloudChoice.OwnDps)
         {
             <label class="form-label mt-3">ID scope</label>
             <input class="form-control" @bind="_model.Cloud.DpsIdScope" placeholder="0ne00XXXXXX" />
@@ -188,9 +217,9 @@
             <label class="form-label mt-2">Global endpoint</label>
             <input class="form-control" @bind="_model.Cloud.DpsGlobalEndpoint" />
         }
-        @if (_model.Cloud.Mode != CloudMode.Offline)
+        @if (_cloud is CloudChoice.OwnIotHub or CloudChoice.OwnDps)
         {
-            <div class="form-text">Keys are stored encrypted on this PC (Windows DPAPI).</div>
+            <div class="form-text">Create the device in your IoT hub (or the enrollment in your DPS) first. Keys are stored encrypted on this PC (Windows DPAPI).</div>
         }
     </div>
 </div>
@@ -222,6 +251,12 @@
 @code {
     [Parameter] public Guid? Id { get; set; }
 
+    /// <summary>COM port of a USB master found by "Scan for masters" on the home page.</summary>
+    [SupplyParameterFromQuery(Name = "port")] public string? FoundPort { get; set; }
+
+    /// <summary>IP address of an Ethernet master found by "Scan for masters" on the home page.</summary>
+    [SupplyParameterFromQuery(Name = "address")] public string? FoundAddress { get; set; }
+
     private MasterConfiguration _model = new() { SensorPorts = [] };
     private MasterTypeInfo? _type;
     private IReadOnlyList<SerialPortInfo> _ports = [];
@@ -233,6 +268,38 @@
     private string? _addressError;
 
     private bool IsNew => Id == null;
+
+    private enum CloudChoice { Offline, OneDevice, OwnIotHub, OwnDps }
+
+    private CloudChoice _cloud = CloudChoice.Offline;
+
+    /// <summary>Already registered on the OneDevice website: DPS with the master's own UID as registration id.</summary>
+    private bool IsRegisteredWithOneDevice =>
+        _model.Cloud.Mode == CloudMode.Dps && MasterUid.Of(_model) is { } uid &&
+        string.Equals(_model.Cloud.DpsRegistrationId, uid.ToMasterId(), StringComparison.OrdinalIgnoreCase);
+
+    private void SetCloud(CloudChoice choice)
+    {
+        _cloud = choice;
+        // "OneDevice" keeps the stored mode: offline until the registration is confirmed, DPS once it is.
+        if (choice != CloudChoice.OneDevice)
+            _model.Cloud.Mode = choice switch
+            {
+                CloudChoice.OwnIotHub => CloudMode.ConnectionString,
+                CloudChoice.OwnDps => CloudMode.Dps,
+                _ => CloudMode.Offline
+            };
+    }
+
+    private static CloudChoice ChoiceOf(MasterConfiguration master) => master.Cloud.Mode switch
+    {
+        CloudMode.ConnectionString => CloudChoice.OwnIotHub,
+        CloudMode.Dps when MasterUid.Of(master) is { } uid &&
+                           string.Equals(master.Cloud.DpsRegistrationId, uid.ToMasterId(), StringComparison.OrdinalIgnoreCase)
+            => CloudChoice.OneDevice,
+        CloudMode.Dps => CloudChoice.OwnDps,
+        _ => CloudChoice.Offline
+    };
 
     private string? HostOfConnection => _model.Connection.Split(':')[0];
 
@@ -298,6 +365,10 @@
             if (info == null)
                 _addressError = $"No IO-Link master answers at {_model.Connection} right now. You can still save it; " +
                                 "the agent then connects without checking the master's serial number.";
+            else if (info.MasterType == null && info.VendorName == null && info.SerialNumber == null)
+                // Only the EtherNet/IP identity answered (OPC UA and the REST interface did not, e.g. still busy).
+                _addressError = $"{info.Description} at {_model.Connection} answered, but did not report its serial " +
+                                "number and type. Enter the address again in a few seconds, or use Search network.";
             else if (info.MasterType == null)
                 _addressError = $"{info.Description} at {_model.Connection} is not a supported master.";
             else
@@ -312,7 +383,7 @@
         }
     }
 
-    protected override void OnParametersSet()
+    protected override async Task OnParametersSetAsync()
     {
         ScanPorts();
         if (IsNew)
@@ -320,8 +391,30 @@
             _model = new MasterConfiguration { SensorPorts = [] };
             _kind = MasterConnectionKind.Usb;
             _network = null;
-            // Preselect the first recognised master that is not configured yet.
-            var free = _ports.FirstOrDefault(p => p.MasterType != null &&
+            _type = null;
+            _cloud = CloudChoice.Offline;
+            if (!string.IsNullOrWhiteSpace(FoundAddress))
+            {
+                // An Ethernet master picked on the home page: ask it who it is (serial number, vendor and product id).
+                _kind = MasterConnectionKind.Ethernet;
+                SetType(MasterCatalog.All.Count(t => t.IsEthernet) == 1 ? MasterCatalog.All.First(t => t.IsEthernet) : null);
+                _model.Connection = FoundAddress.Trim();
+                // Already identified by "Scan for masters": use that answer instead of asking the master again.
+                if (Discovery.Found?.FirstOrDefault(f => f.Network is { MasterType: not null } n &&
+                                                         n.Address == _model.Connection)?.Network is { } known)
+                {
+                    SelectNetworkMaster(known);
+                    return;
+                }
+
+                // Prerendering waits for nothing: the master is asked once the page is interactive.
+                if (RendererInfo.IsInteractive) await OnAddressChangedAsync(new ChangeEventArgs { Value = FoundAddress });
+                return;
+            }
+
+            // A USB master picked on the home page, otherwise the first recognised one that is not configured yet.
+            var free = _ports.FirstOrDefault(p => p.PortName == FoundPort) ??
+                       _ports.FirstOrDefault(p => p.MasterType != null &&
                                                   Runtime.Configuration.Masters.All(m => m.Connection != p.PortName));
             if (free != null) SelectPort(free.PortName);
         }
@@ -333,6 +426,7 @@
                 _model = JsonSerializer.Deserialize<MasterConfiguration>(JsonSerializer.Serialize(existing))!; // edit a copy
             _type = MasterCatalog.Find(_model.MasterType);
             _kind = _type?.ConnectionKind ?? MasterConnectionKind.Usb;
+            _cloud = ChoiceOf(_model);
         }
     }
 
@@ -373,12 +467,17 @@
 
     private async Task SaveAsync()
     {
+        // "OneDevice cloud": saved offline, then registered (the confirmation switches it to DPS).
+        var register = _cloud == CloudChoice.OneDevice && !IsRegisteredWithOneDevice;
+        if (register) _model.Cloud.Mode = CloudMode.Offline;
         _error = Runtime.Validate(_model);
         if (_error != null) return;
         _saving = true;
         try
         {
             await Runtime.SaveMasterAsync(_model);
+            // The home page shows the registration code and follows the registration.
+            if (register) _ = Registrar.StartAsync(_model.Id);
             Nav.NavigateTo("");
         }
         catch (Exception ex)
