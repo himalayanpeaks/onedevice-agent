@@ -1,10 +1,10 @@
-# OneDevice Master Client
+# OneDevice Agent
 
 The agent that runs on the customer's PC and connects IO-Link masters to the OneDevice cloud
 (Azure IoT Hub) – comparable to a LoRaWAN gateway.
 
 ```
-IO-Link sensor ─ IO-Link master ─USB─ OneDevice Master Client ─MQTT/TLS─▶ Azure IoT Hub ─▶ OneDevice website
+IO-Link sensor ─ IO-Link master ─USB─ OneDevice Agent ─MQTT/TLS─▶ Azure IoT Hub ─▶ OneDevice website
                                       (Windows service,
                                        setup page on localhost)
 ```
@@ -45,22 +45,27 @@ Ports are 0-based in the protocol and shown 1-based on the setup page. ISDU erro
 * **Device connection string** (Phase 1): register the master as a device in IoT Hub and paste its connection string.
 * **Device Provisioning Service** (Phase 2): ID scope, registration ID and symmetric key; DPS assigns the hub.
 
-Keys are stored encrypted with Windows DPAPI (machine scope) in `%ProgramData%\OneDevice\MasterClient\agent.json`.
+Keys are stored encrypted with Windows DPAPI (machine scope) in `%ProgramData%\OneDevice\Agent\agent.json`.
 
 ## Install
 
-1. Download `OneDevice.MasterClient-<version>-win-x64.zip` from the GitHub release and extract it
+1. Download `OneDevice.Agent-<version>-win-x64.zip` from the GitHub release and extract it
    (self-contained: no .NET installation needed).
-2. In an administrator PowerShell: `.\Install-Agent.ps1` – installs the Windows service `OneDeviceMasterClient`
+2. In an administrator PowerShell: `.\Install-Agent.ps1` – installs the Windows service `OneDeviceAgent`
    and opens the setup page.
 
-Logs: `%ProgramData%\OneDevice\MasterClient\logs`. Remove with `.\Uninstall-Agent.ps1 [-RemoveData]`.
+**Upgrading from OneDevice Master Client** (the agent's previous name): run the new `Install-Agent.ps1` as usual.
+It removes the old `OneDeviceMasterClient` service and `%ProgramFiles%\OneDevice\MasterClient`, and moves
+configuration and logs from `%ProgramData%\OneDevice\MasterClient` to `%ProgramData%\OneDevice\Agent` (the agent
+does the same on start in console mode). Stored keys stay valid; masters do not have to be registered again.
+
+Logs: `%ProgramData%\OneDevice\Agent\logs`. Remove with `.\Uninstall-Agent.ps1 [-RemoveData]`.
 
 ## Develop
 
 ```
-dotnet test OneDevice.MasterClient/OneDevice.MasterClient.slnx
-dotnet run --project OneDevice.MasterClient/OneDevice.MasterClient.Agent   # console mode, page on localhost:5080
+dotnet test OneDevice.Agent/OneDevice.Agent.slnx
+dotnet run --project OneDevice.Agent/OneDevice.Agent.Service   # console mode, page on localhost:5080
 ```
 
 Set `Agent__ConfigPath` to use a different configuration file. Built on the NuGet packages
