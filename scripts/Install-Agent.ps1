@@ -1,13 +1,15 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Installs (or updates) the OneDevice Master Client as a Windows service.
+    Installs (or updates) the OneDevice Agent as a Windows service.
 .DESCRIPTION
-    Copies the published agent to "%ProgramFiles%\OneDevice\MasterClient", registers the Windows service
-    "OneDeviceMasterClient" (automatic start) and opens the local setup page.
-    Configuration and logs live in "%ProgramData%\OneDevice\MasterClient" and are kept on update.
+    Copies the published agent to "%ProgramFiles%\OneDevice\Agent", registers the Windows service
+    "OneDeviceAgent" (automatic start) and opens the local setup page.
+    Configuration and logs live in "%ProgramData%\OneDevice\Agent" and are kept on update.
+    An installation from before the rename (service "OneDeviceMasterClient") is replaced: its service and program
+    files are removed, its configuration and logs are moved to the new folder.
 .PARAMETER Source
-    Folder with the published agent (contains OneDevice.MasterClient.Agent.exe). Default: the folder of this script.
+    Folder with the published agent (contains OneDevice.Agent.Service.exe). Default: the folder of this script.
 .EXAMPLE
     .\Install-Agent.ps1
 #>
@@ -16,12 +18,31 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$serviceName = 'OneDeviceMasterClient'
-$target = Join-Path $env:ProgramFiles 'OneDevice\MasterClient'
-$exe = Join-Path $target 'OneDevice.MasterClient.Agent.exe'
+$serviceName = 'OneDeviceAgent'
+$target = Join-Path $env:ProgramFiles 'OneDevice\Agent'
+$exe = Join-Path $target 'OneDevice.Agent.Service.exe'
 
-if (-not (Test-Path (Join-Path $Source 'OneDevice.MasterClient.Agent.exe'))) {
-    throw "OneDevice.MasterClient.Agent.exe not found in '$Source'."
+if (-not (Test-Path (Join-Path $Source 'OneDevice.Agent.Service.exe'))) {
+    throw "OneDevice.Agent.Service.exe not found in '$Source'."
+}
+
+# Versions before the rename: OneDevice Master Client.
+$legacyService = Get-Service -Name 'OneDeviceMasterClient' -ErrorAction SilentlyContinue
+if ($legacyService) {
+    Write-Host "Removing old service OneDeviceMasterClient ..."
+    if ($legacyService.Status -ne 'Stopped') {
+        Stop-Service -Name 'OneDeviceMasterClient' -Force
+        $legacyService.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    }
+    & sc.exe delete 'OneDeviceMasterClient' | Out-Null
+}
+$legacyProgramDir = Join-Path $env:ProgramFiles 'OneDevice\MasterClient'
+if (Test-Path $legacyProgramDir) { Remove-Item -Recurse -Force $legacyProgramDir }
+$legacyDataDir = Join-Path $env:ProgramData 'OneDevice\MasterClient'
+$dataDir = Join-Path $env:ProgramData 'OneDevice\Agent'
+if ((Test-Path $legacyDataDir) -and -not (Test-Path $dataDir)) {
+    Write-Host "Moving configuration and logs to $dataDir ..."
+    Move-Item -Path $legacyDataDir -Destination $dataDir
 }
 
 $existing = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
@@ -37,7 +58,7 @@ Copy-Item -Path (Join-Path $Source '*') -Destination $target -Recurse -Force -Ex
 
 if (-not $existing) {
     Write-Host "Registering service $serviceName ..."
-    New-Service -Name $serviceName -BinaryPathName "`"$exe`"" -DisplayName 'OneDevice Master Client' `
+    New-Service -Name $serviceName -BinaryPathName "`"$exe`"" -DisplayName 'OneDevice Agent' `
         -Description 'Connects IO-Link masters on this PC to the OneDevice cloud. Setup page: http://localhost:5080' `
         -StartupType Automatic | Out-Null
     # Restart automatically after a crash (5 s, 30 s, 60 s).
@@ -45,5 +66,5 @@ if (-not $existing) {
 }
 
 Start-Service -Name $serviceName
-Write-Host "OneDevice Master Client is running. Opening http://localhost:5080 ..."
+Write-Host "OneDevice Agent is running. Opening http://localhost:5080 ..."
 Start-Process 'http://localhost:5080'

@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="OneDevice.Agent.Service/OneDevice.Agent.Service.csproj" />
+  <Project Path="OneDevice.Agent.Core.UnitTest/OneDevice.Agent.Core.UnitTest.csproj" />
+  <Project Path="OneDevice.Agent.Core/OneDevice.Agent.Core.csproj" />
+</Solution>
