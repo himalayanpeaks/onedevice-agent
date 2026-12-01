@@ -129,6 +129,161 @@ public class PortEventTests
     }
 
     [Fact]
+    public async Task Port_status_follows_the_io_link_state_and_is_reported_to_the_cloud()
+    {
+        var f = new Fixture();
+        await f.Session.ConnectAsync();
+        await f.Session.ProbePortsAsync();
+        Assert.Null(f.Session.GetPortStatusInfo(0));
+
+        await f.Session.PollCommunicationAsync();
+        Assert.Equal(PortStatusInfo.Operate, f.Session.GetPortStatusInfo(0));
+        f.State = 0x80;
+        await f.Session.PollCommunicationAsync();
+        Assert.Equal(PortStatusInfo.Preoperate, f.Session.GetPortStatusInfo(0));
+        f.State = 0x00;
+        await f.Session.PollCommunicationAsync();
+        Assert.Equal(PortStatusInfo.NoDevice, f.Session.GetPortStatusInfo(0));
+
+        var json = JsonSerializer.Serialize(MasterReport.From(f.Session, "1.0.0"), CloudJson.Options);
+        Assert.Contains("\"connected\":true", json);
+        Assert.Contains("\"status\":\"noDevice\"", json);
+    }
+
+    [Theory]
+    [InlineData(t_eTargetMode.SM_MODE_IOLINK_OPERATE, 0xFF, PortStatusInfo.Operate)]
+    [InlineData(t_eTargetMode.SM_MODE_IOLINK_OPERATE, 0x40, PortStatusInfo.PortDiag)]
+    [InlineData(t_eTargetMode.SM_MODE_IOLINK_OPERATE, 0x00, PortStatusInfo.NoDevice)]
+    [InlineData(t_eTargetMode.SM_MODE_SIO_INPUT, 0x00, PortStatusInfo.DigitalInput)]
+    [InlineData(t_eTargetMode.SM_MODE_SIO_OUTPUT, 0x00, PortStatusInfo.DigitalOutput)]
+    [InlineData(t_eTargetMode.SM_MODE_RESET, 0x00, PortStatusInfo.Deactivated)]
+    [InlineData(t_eTargetMode.SM_MODE_RESET, 0xFF, PortStatusInfo.Operate)]
+    public void Port_mode_and_sensor_state_map_to_the_io_link_port_status(t_eTargetMode mode, byte state,
+        PortStatusInfo expected) =>
+        Assert.Equal(expected, PortStatusInfoMapping.FromMode((byte)mode, state));
+
+    [Fact]
+    public async Task Master_that_stops_answering_is_closed_and_reported_not_connected()
+    {
+        var f = new Fixture();
+        await f.Session.ConnectAsync();
+        await f.Session.ProbePortsAsync();
+        await f.Session.PollCommunicationAsync();
+        var changes = 0;
+        f.Session.StateChanged += (_, _) => changes++;
+
+        f.ModeResult = t_eInternal_Return_Codes.RETURN_CONNECTION_LOST; // USB master unplugged
+        await f.Session.PollCommunicationAsync();
+        Assert.True(f.Session.IsConnected); // a single failed read is not enough
+        f.Time.Advance(f.Session.MasterLostAfter);
+        await f.Session.PollCommunicationAsync();
+
+        Assert.False(f.Session.IsConnected);
+        Assert.Equal(1, changes);
+        Assert.NotNull(f.Session.LastError);
+        Assert.Null(f.Session.GetPortStatusInfo(0));
+        f.Hal.Verify(h => h.Close(), Times.Once);
+        var json = JsonSerializer.Serialize(MasterReport.From(f.Session, "1.0.0"), CloudJson.Options);
+        Assert.Contains("\"connected\":false", json);
+        Assert.Contains("\"status\":null", json); // clears the old value in the twin
+
+        // Plugged in again: the runtime connects it as before.
+        f.ModeResult = t_eInternal_Return_Codes.RETURN_OK;
+        Assert.True(await f.Session.ConnectAsync());
+    }
+
+    [Fact]
+    public async Task Busy_master_is_not_taken_as_lost()
+    {
+        var f = new Fixture();
+        await f.Session.ConnectAsync();
+        f.ModeResult = t_eInternal_Return_Codes.RESULT_SERVICE_PENDING;
+        await f.Session.PollCommunicationAsync();
+        f.Time.Advance(TimeSpan.FromMinutes(1));
+        await f.Session.PollCommunicationAsync();
+
+        Assert.True(f.Session.IsConnected);
+    }
+
+    [Fact]
+    public async Task Master_reported_gone_is_closed_at_once()
+    {
+        var f = new Fixture();
+        await f.Session.ConnectAsync();
+        await f.Session.MarkLostAsync("Master 1392765243 is not plugged in.");
+
+        Assert.False(f.Session.IsConnected);
+        Assert.Equal("Master 1392765243 is not plugged in.", f.Session.LastError);
+        // Nothing is sent to a master that is gone (no port switch back to digital input).
+        f.Hal.Verify(h => h.DisconnectSensorFromMaster(), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("preoperate", t_eTargetMode.SM_MODE_IOLINK_PREOP, PortMode.Preoperate)]
+    [InlineData("digitalInput", t_eTargetMode.SM_MODE_SIO_INPUT, PortMode.DigitalInput)]
+    [InlineData("digitalOutput", t_eTargetMode.SM_MODE_SIO_OUTPUT, PortMode.DigitalOutput)]
+    [InlineData("deactivated", t_eTargetMode.SM_MODE_RESET, PortMode.Deactivated)]
+    public async Task Port_mode_can_be_set_from_the_cloud(string json, t_eTargetMode target, PortMode mode)
+    {
+        var f = new Fixture();
+        await f.Session.ConnectAsync();
+        await f.Session.ProbePortsAsync();
+        var handler = new MasterCommandHandler(f.Session, "1.0.0");
+
+        var response = await handler.HandleAsync("setPortMode", $$"""{"port":0,"mode":"{{json}}"}""", default);
+
+        Assert.Equal(200, response.Status);
+        Assert.True(JsonSerializer.Deserialize<ParameterResponse>(response.Json, CloudJson.Options)!.Success);
+        Assert.Equal(mode, f.Session.GetPortMode(0));
+        f.Hal.Verify(h => h.SetMode(target, It.IsAny<t_ePortModeDetails>(), t_eDsConfigureCommands.DS_CFG_ENABLED,
+            It.IsAny<t_eIoLinkVersion>()), Times.Once);
+        var report = JsonSerializer.Serialize(MasterReport.From(f.Session, "1.0.0"), CloudJson.Options);
+        Assert.Contains($"\"mode\":\"{json}\"", report);
+    }
+
+    [Fact]
+    public async Task Sio_port_is_kept_on_reconnect_and_back_to_operate_reads_the_identity_again()
+    {
+        var f = new Fixture();
+        await f.Session.ConnectAsync();
+        await f.Session.ProbePortsAsync();
+        await f.Session.SetPortModeAsync(0, PortMode.DigitalInput);
+
+        await f.Session.ProbePortsAsync(); // e.g. after the master was plugged in again
+        Assert.Equal(PortState.Empty, f.Session.Ports[0].State); // no IO-Link, no identity
+        f.Hal.Verify(h => h.ConnectSensorWithMaster(It.IsAny<t_eTargetMode>()), Times.Once); // only the first probe
+
+        await f.Session.SetPortModeAsync(0, PortMode.Operate);
+        Assert.Equal(PortState.SensorFound, f.Session.Ports[0].State);
+        Assert.Equal(PortMode.Operate, f.Session.GetPortMode(0));
+    }
+
+    [Fact]
+    public async Task Rejected_port_mode_keeps_the_previous_one()
+    {
+        var f = new Fixture();
+        await f.Session.ConnectAsync();
+        f.Hal.Setup(h => h.SetMode(t_eTargetMode.SM_MODE_SIO_OUTPUT, It.IsAny<t_ePortModeDetails>(),
+                It.IsAny<t_eDsConfigureCommands>(), It.IsAny<t_eIoLinkVersion>()))
+            .Returns(t_eInternal_Return_Codes.RESULT_NOT_SUPPORTED);
+
+        var result = await f.Session.SetPortModeAsync(0, PortMode.DigitalOutput);
+
+        Assert.False(result.Success);
+        Assert.Equal(PortMode.Operate, f.Session.GetPortMode(0));
+    }
+
+    [Fact]
+    public async Task Unknown_port_mode_is_rejected()
+    {
+        var f = new Fixture();
+        await f.Session.ConnectAsync();
+        var response = await new MasterCommandHandler(f.Session, "1.0.0")
+            .HandleAsync("setPortMode", """{"port":0,"mode":"turbo"}""", default);
+        Assert.Equal(400, response.Status);
+    }
+
+    [Fact]
     public async Task Communication_start_on_an_empty_port_probes_it_again()
     {
         var f = new Fixture { SensorAnswers = false, State = 0x00 };

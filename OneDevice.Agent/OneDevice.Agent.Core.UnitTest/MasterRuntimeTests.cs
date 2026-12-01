@@ -7,6 +7,7 @@ using OneDevice.Framework.Libs.Validator;
 using OneDevice.Master.IoLink.Products;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Configuration;
+using OneDevice.Agent.Core.Discovery;
 using OneDevice.Agent.Core.Masters;
 using OneDevice.Agent.Core.Runtime;
 using static OneDevice.Master.IoLink.Products.Definition;
@@ -71,8 +72,14 @@ public class MasterRuntimeTests
         }
     }
 
+    private sealed class FakeScanner : ISerialPortScanner
+    {
+        public List<SerialPortInfo> Ports { get; } = [];
+        public IReadOnlyList<SerialPortInfo> Scan() => Ports.ToList();
+    }
+
     private static (MasterRuntime runtime, FakeCloud cloud, Func<DataTunnel<InternalDataHAL>.DataEventHandler?> pd)
-        Create(TimeProvider? time = null)
+        Create(TimeProvider? time = null, ISerialPortScanner? scanner = null, Action<MasterConfiguration>? configure = null)
     {
         var hal = new Mock<IMasterHAL>();
         DataTunnel<InternalDataHAL>.DataEventHandler? pd = null;
@@ -87,15 +94,43 @@ public class MasterRuntimeTests
         hal.Setup(h => h.ReadRecord(0, 0, out dpp, out len, out ok, out ok)).Returns(t_eInternal_Return_Codes.RETURN_OK);
 
         var config = new MasterConfiguration { Name = "Bench", MasterType = "TmgUsbV2", Connection = "COM3" };
+        configure?.Invoke(config);
         var session = new MasterSession(config, MasterCatalog.TmgUsbV2, hal.Object);
         var cloud = new FakeCloud();
-        return (new MasterRuntime(session, cloud, "1.0.0", NullLogger.Instance, time), cloud, () => pd);
+        return (new MasterRuntime(session, cloud, "1.0.0", NullLogger.Instance, time, scanner), cloud, () => pd);
     }
 
     private static async Task Eventually(Func<bool> condition)
     {
         for (var i = 0; i < 100 && !condition(); i++) await Task.Delay(20);
         Assert.True(condition());
+    }
+
+    [Fact]
+    public async Task UnpluggedUsbMaster_IsReportedNotConnected_AtOnce()
+    {
+        var scanner = new FakeScanner();
+        var port = new SerialPortInfo("COM3", "TMG IO-Link USB Master V2", "2843", "0201", MasterCatalog.TmgUsbV2, "1392765243");
+        scanner.Ports.Add(port);
+        var (runtime, cloud, _) = Create(scanner: scanner, configure: c =>
+        {
+            c.UsbVendorId = "2843";
+            c.UsbProductId = "0201";
+            c.UsbSerialNumber = "1392765243";
+        });
+        await using var _ = runtime;
+        cloud.AllowConnect.SetResult();
+        runtime.Start();
+        await Eventually(() => { lock (cloud.Reports) return cloud.Reports.Any(r => r.Connected); });
+
+        await runtime.CheckPresenceAsync(); // still plugged in
+        Assert.True(runtime.Session.IsConnected);
+
+        scanner.Ports.Clear();
+        await runtime.CheckPresenceAsync();
+
+        Assert.False(runtime.Session.IsConnected);
+        await Eventually(() => { lock (cloud.Reports) return cloud.Reports.Count > 0 && !cloud.Reports[^1].Connected; });
     }
 
     [Fact]

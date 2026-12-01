@@ -47,12 +47,21 @@ public sealed class MasterSession : IAsyncDisposable
     private readonly TimeProvider _time;
     private readonly Dictionary<int, bool?> _communicating = new();
     private readonly Dictionary<int, uint> _sensorStatus = new();
+    private readonly Dictionary<int, PortStatusInfo> _portStatus = new();
+    private DateTimeOffset? _unansweredSince;
     private readonly HashSet<int> _dataStorageDisabled = [];
+    private readonly Dictionary<int, PortMode> _portModes = new();
     private CancellationTokenSource? _monitorCts;
     private Task? _monitor;
 
     /// <summary>How often the communication state of the ports is read (IOL_GetSensorStatus) on a USB master.</summary>
     public static readonly TimeSpan MonitorInterval = MasterCatalog.TmgUsbV2.StatusPollInterval;
+
+    /// <summary>
+    ///     A connected master that answers none of the status reads for this long is taken as gone (unplugged, switched
+    ///     off, network down): the session closes it and the runtime connects it again when it is back.
+    /// </summary>
+    public TimeSpan MasterLostAfter => Type.IsEthernet ? TimeSpan.FromSeconds(10) : TimeSpan.FromSeconds(3);
 
     public MasterSession(MasterConfiguration configuration, MasterTypeInfo type, IMasterHAL hal,
         ILogger? logger = null, TimeProvider? time = null)
@@ -100,6 +109,18 @@ public sealed class MasterSession : IAsyncDisposable
         lock (_stateLock) return _communicating.GetValueOrDefault(port);
     }
 
+    /// <summary>IO-Link port status (OPERATE, NO_DEVICE, DI, ...) as last read from the master, null while unknown.</summary>
+    public PortStatusInfo? GetPortStatusInfo(int port)
+    {
+        lock (_stateLock) return _portStatus.TryGetValue(port, out var s) ? s : null;
+    }
+
+    /// <summary>Mode the port is set to (IO-Link OPERATE unless changed from the cloud or the local page).</summary>
+    public PortMode GetPortMode(int port)
+    {
+        lock (_stateLock) return _portModes.GetValueOrDefault(port, PortMode.Operate);
+    }
+
     /// <summary>Data Storage of the master for this port (on by default).</summary>
     public bool IsDataStorageEnabled(int port)
     {
@@ -135,6 +156,7 @@ public sealed class MasterSession : IAsyncDisposable
             else
             {
                 _logger.LogInformation("Connected to {Type} on {Connection}", Type.DisplayName, Configuration.Connection);
+                _unansweredSince = null;
                 StartMonitor();
             }
         }
@@ -166,13 +188,7 @@ public sealed class MasterSession : IAsyncDisposable
             }
 
             lock (_stateLock) _ports = results;
-            _streamingPort = results.Values.Where(p => p.State == PortState.SensorFound)
-                .Select(p => (int?)p.Port).FirstOrDefault();
-            if (_streamingPort is { } streamPort)
-            {
-                _hal.SensorPortNumber = streamPort;
-                _hal.StartProcessDataAnnouncer();
-            }
+            StartStreamingPort();
         }
         finally
         {
@@ -255,10 +271,12 @@ public sealed class MasterSession : IAsyncDisposable
 
             var status = await Task.Run(() =>
             {
+                // A port in SIO mode or switched off has no Data Storage: the setting applies when it is IO-Link again.
+                if (!GetPortMode(port).IsIoLink()) return t_eInternal_Return_Codes.RETURN_OK;
                 SelectPort(port);
                 try
                 {
-                    return SwitchToIoLink(port);
+                    return ApplyPortMode(port);
                 }
                 finally
                 {
@@ -276,6 +294,54 @@ public sealed class MasterSession : IAsyncDisposable
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    ///     Switches a port to IO-Link OPERATE / PREOPERATE, digital input or output (SIO) or off. A port switched to
+    ///     IO-Link is probed again (identity), and process data is streamed from the first port in OPERATE. The mode is
+    ///     kept for reconnects of the master; the agent starts every port in OPERATE.
+    /// </summary>
+    public async Task<IsduResult> SetPortModeAsync(int port, PortMode mode, CancellationToken ct = default)
+    {
+        IsduResult result;
+        PortMode before;
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!IsConnected) return IsduResult.Failed("Master not connected");
+            if (!IsConfiguredPort(port)) return IsduResult.Failed($"Port {port} is not configured");
+            lock (_stateLock)
+            {
+                before = _portModes.GetValueOrDefault(port, PortMode.Operate);
+                _portModes[port] = mode;
+            }
+
+            var status = await Task.Run(() =>
+            {
+                _hal.StopProcessDataAnnouncer();
+                SelectPort(port);
+                var applied = ApplyPortMode(port);
+                StartStreamingPort();
+                return applied;
+            }, ct).ConfigureAwait(false);
+            var ok = status == t_eInternal_Return_Codes.RETURN_OK;
+            if (!ok)
+                lock (_stateLock) _portModes[port] = before;
+            _logger.LogInformation("Port {Port}: mode {Mode}: {Status}", port, mode, status);
+            result = ok
+                ? new IsduResult(true, [], 0, 0, status.ToString())
+                : IsduResult.Failed($"The master did not accept mode {mode}: {status}");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        RaiseStateChanged();
+        // Back to IO-Link: read the identity (the Device may have been exchanged meanwhile).
+        if (result.Success && mode.IsIoLink() && !before.IsIoLink())
+            await ProbePortsAsync(ct).ConfigureAwait(false);
+        return result;
     }
 
     public async Task DisconnectAsync()
@@ -302,8 +368,27 @@ public sealed class MasterSession : IAsyncDisposable
                 _hal.Close();
             }).ConfigureAwait(false);
             IsConnected = false;
-            lock (_stateLock)
-                _ports = ConfiguredPorts().ToDictionary(p => p, p => new PortStatus(p, PortState.NotProbed));
+            ResetPortState();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        RaiseStateChanged();
+    }
+
+    /// <summary>
+    ///     The master is gone (e.g. its USB device disappeared): closes it without talking to it, so the runtime connects
+    ///     it again when it is back. Reported to the cloud as not connected.
+    /// </summary>
+    public async Task MarkLostAsync(string reason)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!IsConnected) return;
+            LoseConnection(reason);
         }
         finally
         {
@@ -322,14 +407,52 @@ public sealed class MasterSession : IAsyncDisposable
 
     // ---- internals (called with _gate held) ----
 
+    private void ResetPortState()
+    {
+        lock (_stateLock)
+        {
+            _ports = ConfiguredPorts().ToDictionary(p => p, p => new PortStatus(p, PortState.NotProbed));
+            _communicating.Clear();
+            _sensorStatus.Clear();
+            _portStatus.Clear();
+        }
+    }
+
+    /// <summary>Closes a master that no longer answers. Also called from the communication monitor itself.</summary>
+    private void LoseConnection(string reason)
+    {
+        _logger.LogWarning("{Type} on {Connection}: {Reason}", Type.DisplayName, Configuration.Connection, reason);
+        _monitorCts?.Cancel(); // the monitor stops by itself; a new one starts with the next connection
+        _monitorCts = null;
+        _monitor = null;
+        _streamingPort = null;
+        try
+        {
+            _hal.StopProcessDataAnnouncer();
+            _hal.Close();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Closing the lost master");
+        }
+
+        IsConnected = false;
+        LastError = reason;
+        _unansweredSince = null;
+        ResetPortState();
+    }
+
     private PortStatus ProbePort(int port)
     {
         try
         {
             _hal.SensorPortNumber = port;
-            var mode = SwitchToIoLink(port);
+            var portMode = GetPortMode(port);
+            var mode = ApplyPortMode(port);
             if (mode != t_eInternal_Return_Codes.RETURN_OK)
-                return new PortStatus(port, PortState.Error, Error: $"Port could not be switched to IO-Link: {mode}");
+                return new PortStatus(port, PortState.Error, Error: $"Port could not be switched to {portMode}: {mode}");
+            // Digital I/O or switched off: no IO-Link communication, so no identity to read.
+            if (!portMode.IsIoLink()) return new PortStatus(port, PortState.Empty);
 
             var page = Read(StandardIndex.DirectParameterPage1, 0);
             if (!page.Success)
@@ -362,12 +485,35 @@ public sealed class MasterSession : IAsyncDisposable
         }
     }
 
-    /// <summary>Port to IO-Link OPERATE, with the master's Data Storage as configured for the port.</summary>
-    private t_eInternal_Return_Codes SwitchToIoLink(int port) =>
-        IsDataStorageEnabled(port)
-            ? _hal.ConnectSensorWithMaster()
-            : _hal.SetMode(t_eTargetMode.SM_MODE_IOLINK_OPERATE, t_ePortModeDetails.SM_MODE_FREE_RUNNING,
-                t_eDsConfigureCommands.DS_CFG_DISABLED, t_eIoLinkVersion.VERSION_1_1);
+    /// <summary>
+    ///     Sets the selected port to its mode (<see cref="GetPortMode" />), with the master's Data Storage as configured
+    ///     for the port.
+    /// </summary>
+    private t_eInternal_Return_Codes ApplyPortMode(int port)
+    {
+        var mode = GetPortMode(port);
+        var dataStorage = IsDataStorageEnabled(port);
+        if (mode == PortMode.Operate && dataStorage) return _hal.ConnectSensorWithMaster();
+        return _hal.SetMode(mode.ToTargetMode(), t_ePortModeDetails.SM_MODE_FREE_RUNNING,
+            dataStorage ? t_eDsConfigureCommands.DS_CFG_ENABLED : t_eDsConfigureCommands.DS_CFG_DISABLED,
+            t_eIoLinkVersion.VERSION_1_1);
+    }
+
+    /// <summary>
+    ///     Streams the process data of the first port with a sensor in OPERATE (the only mode with cyclic process data);
+    ///     nothing when there is none.
+    /// </summary>
+    private void StartStreamingPort()
+    {
+        _hal.StopProcessDataAnnouncer();
+        List<PortStatus> ports;
+        lock (_stateLock) ports = _ports.Values.OrderBy(p => p.Port).ToList();
+        _streamingPort = ports.Where(p => p.State == PortState.SensorFound && GetPortMode(p.Port) == PortMode.Operate)
+            .Select(p => (int?)p.Port).FirstOrDefault();
+        if (_streamingPort is not { } streamPort) return;
+        _hal.SensorPortNumber = streamPort;
+        _hal.StartProcessDataAnnouncer();
+    }
 
     private IsduResult Read(ushort index, byte subindex)
     {
@@ -476,59 +622,107 @@ public sealed class MasterSession : IAsyncDisposable
         _monitor = null;
     }
 
+    /// <summary>What a status read of one port returned.</summary>
+    /// <param name="Answered">The master answered (also "busy"); false when it is not reachable.</param>
+    /// <param name="Communicating">PREOPERATE / OPERATE; null when not known.</param>
+    private readonly record struct PortReading(bool Answered, bool? Communicating, PortStatusInfo? Status, uint SensorStatus);
+
+    /// <summary>Return codes that mean the master itself is not reachable (not: the port or the Device has a problem).</summary>
+    private static bool IsMasterUnreachable(t_eInternal_Return_Codes code) => code is
+        t_eInternal_Return_Codes.RETURN_CONNECTION_LOST or t_eInternal_Return_Codes.RETURN_DEVICE_NOT_AVAILABLE or
+        t_eInternal_Return_Codes.RETURN_UART_TIMEOUT or t_eInternal_Return_Codes.RETURN_UNKNOWN_HANDLE or
+        t_eInternal_Return_Codes.RETURN_INTERNAL_ERROR;
+
     /// <summary>
-    ///     Communication state of the selected port: IOL_GetMode sensor state (0xFF OPERATE, 0x80 PREOPERATE,
-    ///     0x40 wrong sensor, 0x00 disconnected) – reliable on the TMG USB V2, whose IOL_GetSensorStatus stays 0 until
-    ///     the port is reconfigured. Falls back to the sensor status bits for HALs without GetMode.
+    ///     Communication state of a port: IOL_GetMode sensor state (0xFF OPERATE, 0x80 PREOPERATE, 0x40 wrong sensor,
+    ///     0x00 disconnected) and port mode – reliable on the TMG USB V2, whose IOL_GetSensorStatus stays 0 until the
+    ///     port is reconfigured. Falls back to the sensor status bits for HALs without GetMode.
     /// </summary>
-    private bool? ReadSensorState(out uint state)
+    private PortReading ReadPort(int port)
     {
         try
         {
-            var result = _hal.GetMode(out _, out _, out _, out _, out _, out var sensorState, out _, out _);
-            state = sensorState;
-            // RESULT_SERVICE_PENDING and errors: state not known right now
-            return result == t_eInternal_Return_Codes.RETURN_OK ? sensorState is 0xFF or 0x80 : null;
+            SelectPort(port);
+            try
+            {
+                var result = _hal.GetMode(out _, out _, out _, out _, out var mode, out var state, out _, out _);
+                // RESULT_SERVICE_PENDING and port errors: the master answered, the state is not known right now
+                return result == t_eInternal_Return_Codes.RETURN_OK
+                    ? new PortReading(true, state is 0xFF or 0x80, PortStatusInfoMapping.FromMode(mode, state), state)
+                    : new PortReading(!IsMasterUnreachable(result), null, null, state);
+            }
+            catch (NotImplementedException)
+            {
+                var result = _hal.GetSensorStatus(out var status);
+                return result == t_eInternal_Return_Codes.RETURN_OK
+                    ? new PortReading(true, SensorStatusBits.IsCommunicating(status),
+                        PortStatusInfoMapping.FromSensorStatus(status), status)
+                    : new PortReading(!IsMasterUnreachable(result), null, null, status);
+            }
         }
-        catch (NotImplementedException)
+        catch (Exception ex)
         {
-            state = 0;
-            return _hal.GetSensorStatus(out state) == t_eInternal_Return_Codes.RETURN_OK
-                ? SensorStatusBits.IsCommunicating(state)
-                : null;
+            _logger.LogDebug(ex, "Reading the state of port {Port} failed", port);
+            return new PortReading(false, null, null, 0);
         }
     }
 
-    /// <summary>Reads the sensor state of every port and records communication lost / started.</summary>
+    /// <summary>
+    ///     Reads the state of every port, records communication lost / started and notices a master that no longer
+    ///     answers (<see cref="MasterLostAfter" />).
+    /// </summary>
     internal async Task PollCommunicationAsync(CancellationToken ct = default)
     {
         var started = new List<int>();
+        var changed = false;
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (!IsConnected) return;
+            var answered = false;
             foreach (var port in ConfiguredPorts())
             {
-                SelectPort(port);
-                if (ReadSensorState(out var status) is not { } now) continue;
-                bool? before;
+                var reading = ReadPort(port);
+                answered |= reading.Answered;
+                if (reading.Status is { } info)
+                    lock (_stateLock)
+                    {
+                        if (!_portStatus.TryGetValue(port, out var before) || before != info)
+                        {
+                            _portStatus[port] = info;
+                            changed = true;
+                            _logger.LogInformation("Port {Port}: {Status}", port, info);
+                        }
+                    }
+
+                if (reading.Communicating is not { } now) continue;
+                var status = reading.SensorStatus;
+                bool? was;
                 uint? previousStatus;
                 lock (_stateLock)
                 {
                     previousStatus = _sensorStatus.TryGetValue(port, out var p) ? p : null;
                     _sensorStatus[port] = status;
-                    before = _communicating.GetValueOrDefault(port);
+                    was = _communicating.GetValueOrDefault(port);
                     _communicating[port] = now;
                 }
 
                 if (previousStatus != status)
                     _logger.LogDebug("Port {Port}: sensor status 0x{Status:X2}", port, status);
-                if (before == null || now == before) continue;
+                if (was == null || now == was) continue;
                 var kind = now ? PortEventKind.CommunicationStarted : PortEventKind.CommunicationLost;
                 var ev = Events.Add(port, _time.GetUtcNow(), kind, sensorStatus: status);
                 _logger.LogInformation("Port {Port}: {Kind} (sensor status 0x{Status:X2}, #{Sequence})", port, kind,
                     status, ev.Sequence);
                 if (now) started.Add(port);
+            }
+
+            var time = _time.GetUtcNow();
+            if (answered || !ConfiguredPorts().Any()) _unansweredSince = null;
+            else if ((_unansweredSince ??= time) + MasterLostAfter <= time)
+            {
+                LoseConnection($"{Type.DisplayName} does not answer any more (unplugged, switched off or not reachable).");
+                changed = true;
             }
         }
         finally
@@ -537,6 +731,8 @@ public sealed class MasterSession : IAsyncDisposable
             _gate.Release();
         }
 
+        if (changed) RaiseStateChanged();
+        if (!IsConnected) return;
         // A sensor that starts communicating on a port without identity (plugged in, or too slow at startup)
         // is probed again.
         if (started.Any(p => Ports.FirstOrDefault(s => s.Port == p)?.State != PortState.SensorFound))

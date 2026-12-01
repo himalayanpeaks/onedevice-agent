@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Discovery;
@@ -12,6 +13,12 @@ namespace OneDevice.Agent.Core.Runtime;
 public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
 {
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(15);
+
+    /// <summary>While a USB master with a USB identity is connected, it is looked for among the COM ports this often.</summary>
+    internal static readonly TimeSpan PresenceCheckInterval = TimeSpan.FromSeconds(5);
+
+    private readonly SemaphoreSlim _reportGate = new(1, 1);
+    private string? _lastReport;
 
     private readonly string _agentVersion;
     private readonly ILogger _logger;
@@ -47,7 +54,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         Telemetry.Changed += OnTelemetryChanged;
         Session.ProcessDataChanged += OnProcessData;
         Session.Events.Added += OnPortEvent;
-        Session.StateChanged += (_, _) => Changed?.Invoke(this, EventArgs.Empty);
+        Session.StateChanged += OnSessionStateChanged;
         Cloud.StateChanged += OnCloudStateChanged;
     }
 
@@ -70,6 +77,14 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
             if (Telemetry.IsActive && Session.LatestProcessData is { } latest)
                 await SendAsync(ToMessage(latest)).ConfigureAwait(false);
         });
+    }
+
+    // Master connected / lost, ports probed, port status changed: the cloud sees it at once.
+    private void OnSessionStateChanged(object? sender, EventArgs e)
+    {
+        Changed?.Invoke(this, EventArgs.Empty);
+        if (_stop.IsCancellationRequested) return;
+        _ = Task.Run(() => ReportAsync(_stop.Token, onlyIfChanged: true));
     }
 
     public MasterSession Session { get; }
@@ -151,10 +166,12 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
 
         Session.ProcessDataChanged -= OnProcessData;
         Session.Events.Added -= OnPortEvent;
+        Session.StateChanged -= OnSessionStateChanged;
         Telemetry.Dispose();
         await Session.DisposeAsync().ConfigureAwait(false);
         await Cloud.DisposeAsync().ConfigureAwait(false);
         _stop.Dispose();
+        _reportGate.Dispose();
     }
 
     private async Task RunAsync(CancellationToken ct)
@@ -165,6 +182,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         {
             try
             {
+                if (Session.IsConnected) await CheckPresenceAsync().ConfigureAwait(false);
                 if (!Session.IsConnected && await FindMasterAsync(ct).ConfigureAwait(false) &&
                     await Session.ConnectAsync(ct).ConfigureAwait(false))
                 {
@@ -191,7 +209,9 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
 
             try
             {
-                await Task.Delay(RetryDelay, ct).ConfigureAwait(false);
+                // Running: check soon whether a USB master is still plugged in. Otherwise retry what failed.
+                var running = Session.IsConnected && (cloudConnected || Cloud is OfflineCloudConnector) && WatchesUsbPresence;
+                await Task.Delay(running ? PresenceCheckInterval : RetryDelay, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -260,6 +280,33 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         return true;
     }
 
+    private bool WatchesUsbPresence =>
+        !Session.Type.IsEthernet && _scanner != null && MasterPortResolver.HasUsbIdentity(Session.Configuration);
+
+    /// <summary>
+    ///     A connected USB master whose USB device is gone (unplugged, USB hub off) is closed at once, so the cloud shows
+    ///     it as not connected. The status reads of the session notice a master that stops answering, too, but only
+    ///     after <see cref="MasterSession.MasterLostAfter" /> and only when the driver reports an error.
+    /// </summary>
+    internal async Task CheckPresenceAsync()
+    {
+        if (!WatchesUsbPresence) return;
+        IReadOnlyList<SerialPortInfo> ports;
+        try
+        {
+            ports = _scanner!.Scan();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Master {Name}: COM ports could not be listed", Session.Configuration.Name);
+            return; // not known: keep the master
+        }
+
+        var found = MasterPortResolver.Resolve(Session.Configuration, ports);
+        if (found.Port == null)
+            await Session.MarkLostAsync(found.Error ?? "The master is not plugged in any more.").ConfigureAwait(false);
+    }
+
     /// <summary>
     ///     Points the session at the COM port where this master (by USB serial number) is plugged in now. False when it
     ///     is not plugged in: then nothing is opened, so another master that got this master's old COM port is never
@@ -298,14 +345,40 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         return true;
     }
 
-    private async Task ReportAsync(CancellationToken ct)
+    /// <param name="onlyIfChanged">Skip when the cloud already has this state (state changes of the session).</param>
+    private async Task ReportAsync(CancellationToken ct, bool onlyIfChanged = false)
     {
         try
         {
-            await Cloud.ReportStateAsync(MasterReport.From(Session, _agentVersion), ct).ConfigureAwait(false);
+            await _reportGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var report = MasterReport.From(Session, _agentVersion);
+                var json = JsonSerializer.Serialize(report, CloudJson.Options);
+                if (onlyIfChanged && json == _lastReport) return;
+                if (Cloud.State != CloudConnectionState.Connected)
+                {
+                    _lastReport = null; // sent with the next connection
+                    return;
+                }
+
+                await Cloud.ReportStateAsync(report, ct).ConfigureAwait(false);
+                _lastReport = json;
+            }
+            finally
+            {
+                _reportGate.Release();
+            }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+        }
+        catch (ObjectDisposedException) when (_stop.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _lastReport = null;
             _logger.LogWarning(ex, "Reporting state of {Name} failed", Session.Configuration.Name);
         }
     }

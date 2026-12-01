@@ -13,6 +13,10 @@ namespace OneDevice.Agent.Core.Cloud;
 ///         <item>getEvents {port, after} → <see cref="EventsResponse" /> (IO-Link Events, communication lost / started)</item>
 ///         <item>setDataStorage {port, enabled} → {success, error} (master Data Storage on / off for the port)</item>
 ///         <item>
+///             setPortMode {port, mode} → {success, error}: mode operate, preoperate (IO-Link), digitalInput,
+///             digitalOutput (SIO) or deactivated
+///         </item>
+///         <item>
 ///             startProcessData {leaseSeconds} → <see cref="StreamingStatus" /> (stream process data to the cloud
 ///             until the lease runs out; call again to renew)
 ///         </item>
@@ -74,6 +78,13 @@ public sealed class MasterCommandHandler(
             {
                 if (!TryParse<DataStorageRequest>(payloadJson, out var request, out var error)) return error!;
                 var result = await session.SetDataStorageAsync(request!.Port, request.Enabled, ct).ConfigureAwait(false);
+                return CommandResponse.Ok(ParameterResponse.From(result));
+            }
+            case "setportmode":
+            {
+                if (!TryParse<PortModeRequest>(payloadJson, out var request, out var error)) return error!;
+                if (!Enum.IsDefined(request!.Mode)) return CommandResponse.Error(400, "Unknown mode");
+                var result = await session.SetPortModeAsync(request.Port, request.Mode, ct).ConfigureAwait(false);
                 return CommandResponse.Ok(ParameterResponse.From(result));
             }
             case "startprocessdata":

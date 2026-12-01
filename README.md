@@ -29,13 +29,14 @@ Each master is one IoT Hub device. Supported masters: TMG IO-Link USB Master V2 
 | | Name | Payload |
 |---|---|---|
 | Telemetry | property `messageType=processData` | `{ masterId, masterName, port, vendorId, deviceId, timestamp, pdIn (hex), pdValid, schemaVersion }` |
-| Device twin (reported) | `oneDevice` | master name/type/port count/connected, agent version, `ports.portN` = state + sensor identity |
+| Device twin (reported) | `oneDevice` | master name/type/port count, `connected` (master reachable: false within seconds after it is unplugged or stops answering), agent version, `ports.portN` = probe state + sensor identity + `mode` (set with the direct method `setPortMode {port, mode}`: `operate`, `preoperate`, `digitalInput`, `digitalOutput`, `deactivated`) + `status` (IO-Link port status: `operate`, `preoperate`, `noDevice`, `portDiag`, `deactivated`, `digitalInput`, `digitalOutput`, or null) |
 | Direct method | `readParameter` | `{ port, index, subindex }` → `{ success, data (hex), isduError, error }` |
 | Direct method | `writeParameter` | `{ port, index, subindex, data (hex) }` → `{ success, isduError, error }` |
 | Direct method | `rescan` | – → reported state after probing the ports again |
 | Direct method | `getState` | – → reported state |
 | Direct method | `getEvents` | `{ port, after }` → `{ lastSequence, communicating, sensorStatus, dataStorageEnabled, events }`: IO-Link Events (mode / type normalized to 1–3) and communication lost / started of the port, numbered |
 | Direct method | `setDataStorage` | `{ port, enabled }` → `{ success, isduError, error }`: master Data Storage on / off for the port (reset tests need it off) |
+| Direct method | `setPortMode` | `{ port, mode }` → `{ success, isduError, error }`: port to IO-Link `operate` / `preoperate`, SIO `digitalInput` / `digitalOutput`, or `deactivated` (kept until the agent restarts) |
 
 Ports are 0-based in the protocol and shown 1-based on the setup page. ISDU errors are reported as e.g.
 `0x8030` "Parameter value out of range".

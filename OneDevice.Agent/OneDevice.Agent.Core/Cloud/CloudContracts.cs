@@ -83,12 +83,21 @@ public sealed record MasterReport(
         session.IsConnected,
         agentVersion,
         // Twin property names may not contain '.', '$' or spaces: "port0", "port1", ...
-        session.Ports.ToDictionary(p => $"port{p.Port}", PortReport.From));
+        session.Ports.ToDictionary(p => $"port{p.Port}", p => PortReport.From(p, session.GetPortStatusInfo(p.Port), session.GetPortMode(p.Port))));
 }
 
+/// <param name="State">What the agent found when it probed the port (sensor identity read or not).</param>
+/// <param name="Status">
+///     IO-Link port status read continuously from the master (OPERATE, PREOPERATE, NO_DEVICE, DI, DO, ...); null
+///     while not known. Always written (also null): the twin is patched, so an omitted value would keep the old one.
+/// </param>
+/// <param name="Mode">Mode the port is set to (setPortMode): operate, preoperate, digitalInput, digitalOutput, deactivated.</param>
 public sealed record PortReport(
     int Port,
     PortState State,
+    PortMode Mode,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    PortStatusInfo? Status,
     string? Error,
     int? VendorId,
     int? DeviceId,
@@ -103,8 +112,8 @@ public sealed record PortReport(
     string? FirmwareRevision,
     string? ApplicationSpecificTag)
 {
-    public static PortReport From(PortStatus p) => new(
-        p.Port, p.State, p.Error,
+    public static PortReport From(PortStatus p, PortStatusInfo? status = null, PortMode mode = PortMode.Operate) => new(
+        p.Port, p.State, mode, status, p.Error,
         p.Sensor?.VendorId, p.Sensor?.DeviceId, p.Sensor?.IoLinkRevision, p.Sensor?.ProcessDataInBits,
         p.Sensor?.VendorName, p.Sensor?.ProductName, p.Sensor?.ProductId, p.Sensor?.ProductText,
         p.Sensor?.SerialNumber, p.Sensor?.HardwareRevision, p.Sensor?.FirmwareRevision,
@@ -131,6 +140,9 @@ public sealed record EventsResponse(
     uint? SensorStatus,
     bool DataStorageEnabled,
     IReadOnlyList<PortEvent> Events);
+
+/// <summary>Request of the direct method setPortMode.</summary>
+public sealed record PortModeRequest(int Port, PortMode Mode);
 
 /// <summary>Request of the direct method setDataStorage.</summary>
 public sealed record DataStorageRequest(int Port, bool Enabled);
