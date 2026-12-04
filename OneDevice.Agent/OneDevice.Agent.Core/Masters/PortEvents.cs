@@ -1,4 +1,4 @@
-namespace OneDevice.Agent.Core.Masters;
+﻿namespace OneDevice.Agent.Core.Masters;
 
 public enum PortEventKind
 {
@@ -9,7 +9,13 @@ public enum PortEventKind
     CommunicationLost,
 
     /// <summary>The Device reached PREOPERATE / OPERATE again: a communication startup sequence took place.</summary>
-    CommunicationStarted
+    CommunicationStarted,
+
+    /// <summary>
+    ///     CANopen emergency message (EMCY) of a node: <see cref="PortEvent.Code" /> = EMCY error code (e.g. 0x4210),
+    ///     <see cref="PortEvent.SensorStatus" /> = error register (0x1001).
+    /// </summary>
+    Emergency
 }
 
 /// <summary>Something that happened on a port, numbered in the order it was seen.</summary>

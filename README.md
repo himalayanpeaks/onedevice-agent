@@ -1,4 +1,4 @@
-# OneDevice Agent
+﻿# OneDevice Agent
 
 The agent that runs on the customer's PC and connects IO-Link masters to the OneDevice cloud
 (Azure IoT Hub) – comparable to a LoRaWAN gateway.
@@ -22,7 +22,9 @@ IO-Link sensor ─ IO-Link master ─USB─ OneDevice Agent ─MQTT/TLS─▶ Az
 4. **Answers cloud commands** (IoT Hub direct methods) – see below.
 5. Reconnects automatically after the master is unplugged or the network is down.
 
-Each master is one IoT Hub device. Supported masters: TMG IO-Link USB Master V2 (more to come).
+Each master is one IoT Hub device. Supported masters: TMG IO-Link USB Master V2, Comtrol IO-Link Master
+(Ethernet), and CANopen devices on an Ixxat USB-to-CAN adapter (one master per adapter; its "ports" are the
+CANopen node-IDs, cloud id `can-<usb vid>-<usb pid>-<adapter serial>`).
 
 ## Cloud contract (Azure IoT Hub)
 
@@ -38,8 +40,28 @@ Each master is one IoT Hub device. Supported masters: TMG IO-Link USB Master V2 
 | Direct method | `setDataStorage` | `{ port, enabled }` → `{ success, isduError, error }`: master Data Storage on / off for the port (reset tests need it off) |
 | Direct method | `setPortMode` | `{ port, mode }` → `{ success, isduError, error }`: port to IO-Link `operate` / `preoperate`, SIO `digitalInput` / `digitalOutput`, or `deactivated` (kept until the agent restarts) |
 
+| Direct method | `sendNmt` | CANopen only: `{ port, command }` → `{ success, error }`: NMT `start`, `stop`, `enterPreOperational`, `resetNode` or `resetCommunication` for node `port` |
+
 Ports are 0-based in the protocol and shown 1-based on the setup page. ISDU errors are reported as e.g.
 `0x8030` "Parameter value out of range".
+
+### CANopen masters (`protocol: "canOpen"`)
+
+- **Ports are node-IDs** (1..127): `ports.port5` is node 5. Only configured nodes are reported.
+- **Identity**: `vendorId` / `deviceId` carry vendor-ID and product code (object 0x1018 sub 1 / 2, 32 bits) and
+  `ports.portN.canOpen` adds `nmtState` (`operational`, `preOperational`, `stopped`, `initializing`, `unknown` =
+  no heartbeat), `vendorId`, `productCode`, `revisionNumber`, `serialNumber`, `deviceType` and `tpdoMapping`.
+- **Parameters**: `readParameter` / `writeParameter` are SDO transfers (expedited or segmented). A failed transfer
+  has `isduError` 0 and the SDO abort code in `abortCode`, e.g. `0x06010002` "attempt to write a read only object".
+- **Process data**: TPDOs are configurable per device, so the agent never assumes a layout. It reads the node's
+  current TPDO mapping (0x1800.. / 0x1A00..) without changing it, reports it as `tpdoMapping`
+  (`{ tpdo, index, subindex, bitLength, bitOffset }`) and sends `pdIn` = all valid TPDOs concatenated. The website
+  decodes the mapped objects with the EDS data types. PDOs only flow while the node is NMT operational; the agent
+  never changes a node's NMT state by itself.
+- **Port mode** = NMT state: `operate` = operational (NMT start), `preoperate` = pre-operational, `deactivated` =
+  stopped (NMT stop). Data Storage and digital I/O do not exist on CANopen.
+- **Events** (`getEvents`, `portEvent`): EMCY messages as kind `emergency` (code = EMCY error code, sensorStatus =
+  error register 0x1001); heartbeat lost / boot-up as `communicationLost` / `communicationStarted`.
 
 ## Cloud authentication
 

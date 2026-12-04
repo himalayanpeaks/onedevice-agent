@@ -1,4 +1,5 @@
-using OneDevice.Framework.Libs.Validator;
+﻿using OneDevice.Framework.Libs.Validator;
+using OneDevice.Master.CanOpen.Products;
 using OneDevice.Master.IoLink.Products;
 using OneDevice.Master.IoLink.Products.Comtrol;
 
@@ -11,7 +12,20 @@ public enum MasterConnectionKind
     Usb,
 
     /// <summary>Ethernet. Connection = IP address, optionally with the OPC UA port ("192.168.1.10:4840").</summary>
-    Ethernet
+    Ethernet,
+
+    /// <summary>
+    ///     CAN adapter (USB device, not a COM port). Connection = adapter hardware ID and bit rate ("HW733508@250k");
+    ///     the master's "ports" are CANopen node-IDs 1..127.
+    /// </summary>
+    Can
+}
+
+/// <summary>Fieldbus protocol of a master's devices.</summary>
+public enum MasterProtocol
+{
+    IoLink,
+    CanOpen
 }
 
 /// <summary>A supported IO-Link master model.</summary>
@@ -31,15 +45,28 @@ public sealed record MasterTypeInfo(
 {
     public bool IsEthernet => ConnectionKind == MasterConnectionKind.Ethernet;
 
+    public bool IsCan => ConnectionKind == MasterConnectionKind.Can;
+
+    public MasterProtocol Protocol => IsCan ? MasterProtocol.CanOpen : MasterProtocol.IoLink;
+
     /// <summary>
     ///     How often the communication state of the ports is read. An Ethernet master answers every read with HTTP
     ///     requests, so it is asked less often than a USB master.
     /// </summary>
-    public TimeSpan StatusPollInterval => IsEthernet ? TimeSpan.FromSeconds(1) : TimeSpan.FromMilliseconds(200);
+    public TimeSpan StatusPollInterval => ConnectionKind switch
+    {
+        MasterConnectionKind.Ethernet => TimeSpan.FromSeconds(1),
+        MasterConnectionKind.Can => TimeSpan.FromMilliseconds(500), // NMT states come from heartbeats: only read locally
+        _ => TimeSpan.FromMilliseconds(200)
+    };
 
     /// <summary>Validates <see cref="Configuration.MasterConfiguration.Connection" /> for this kind of master.</summary>
-    public IValidator CreateConnectionValidator() =>
-        IsEthernet ? new IpAddressValidator() : new ComportValidator();
+    public IValidator CreateConnectionValidator() => ConnectionKind switch
+    {
+        MasterConnectionKind.Ethernet => new IpAddressValidator(),
+        MasterConnectionKind.Can => new CanConnectionValidator(),
+        _ => new ComportValidator()
+    };
 }
 
 /// <summary>Masters the agent can drive, and how to create their HAL.</summary>
@@ -53,7 +80,18 @@ public static class MasterCatalog
         new("ComtrolEthernet", "Comtrol IO-Link Master (Ethernet)", ComtrolMaster.DefaultNumberOfPorts, null, null,
             MasterConnectionKind.Ethernet);
 
-    public static IReadOnlyList<MasterTypeInfo> All { get; } = [TmgUsbV2, ComtrolEthernet];
+    /// <summary>
+    ///     CANopen devices on an Ixxat CAN adapter (USB-to-CAN, USB-to-CAN FD). One "port" per CANopen node-ID
+    ///     (1..127); the adapter is found by the Ixxat VCI driver, not as a COM port.
+    /// </summary>
+    public static readonly MasterTypeInfo IxxatCanOpen =
+        new("IxxatCanOpen", "Ixxat USB-to-CAN (CANopen)", CanOpenMaster.MaxNodeId + 1, null, null,
+            MasterConnectionKind.Can);
+
+    /// <summary>USB vendor id of Ixxat / HMS adapters (hex, upper case).</summary>
+    public const string IxxatUsbVendorId = "08D8";
+
+    public static IReadOnlyList<MasterTypeInfo> All { get; } = [TmgUsbV2, ComtrolEthernet, IxxatCanOpen];
 
     public static MasterTypeInfo? Find(string? key) =>
         All.FirstOrDefault(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase));
@@ -65,7 +103,14 @@ public static class MasterCatalog
             string.Equals(t.UsbVendorId, vendorId, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(t.UsbProductId, productId, StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>Creates the HAL for a master type.</summary>
+    /// <summary>Creates the HAL of a CANopen master type.</summary>
+    public static ICanOpenMasterHAL CreateCanOpenHal(MasterTypeInfo type) => type.Key switch
+    {
+        "IxxatCanOpen" => new CanOpenMaster { ProcessDataReadDelayMs = 20 },
+        _ => throw new NotSupportedException($"Master type '{type.Key}' is not a CANopen master.")
+    };
+
+    /// <summary>Creates the HAL for an IO-Link master type.</summary>
     public static IMasterHAL CreateHal(MasterTypeInfo type) => type.Key switch
     {
         "TmgUsbV2" => new TmgMaster2 { ProcessDataReadDelayMs = 50 },

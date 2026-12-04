@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OneDevice.Framework.Libs.Validator;
@@ -34,7 +34,7 @@ public sealed record ProcessDataSample(int Port, byte[] Data, bool? IsValid, Dat
 ///     per <see cref="MasterConfiguration.TelemetryIntervalSeconds" />. Masters with one shared PD channel (TMG USB V2)
 ///     stream the first port that has a sensor.
 /// </remarks>
-public sealed class MasterSession : IAsyncDisposable
+public sealed class MasterSession : IMasterSession
 {
     private readonly IMasterHAL _hal;
     private readonly ILogger _logger;
@@ -134,7 +134,7 @@ public sealed class MasterSession : IAsyncDisposable
     public event EventHandler? StateChanged;
 
     /// <summary>The master cannot be connected right now (e.g. not plugged in); shown on the local page.</summary>
-    internal void ReportUnavailable(string error)
+    public void ReportUnavailable(string error)
     {
         if (LastError == error) return;
         LastError = error;

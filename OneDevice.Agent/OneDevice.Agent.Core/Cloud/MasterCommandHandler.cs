@@ -1,5 +1,6 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Master.CanOpen.Products;
 
 namespace OneDevice.Agent.Core.Cloud;
 
@@ -21,10 +22,16 @@ namespace OneDevice.Agent.Core.Cloud;
 ///             until the lease runs out; call again to renew)
 ///         </item>
 ///         <item>stopProcessData → <see cref="StreamingStatus" /></item>
+///         <item>
+///             sendNmt {port, command} → {success, error} (CANopen masters only): command start, stop,
+///             enterPreOperational, resetNode or resetCommunication for node "port"
+///         </item>
 ///     </list>
+///     CANopen masters: "port" is the node-ID, readParameter / writeParameter are SDO transfers (errors in abortCode),
+///     setPortMode operate / preoperate / deactivated sends NMT start / enter pre-operational / stop.
 /// </summary>
 public sealed class MasterCommandHandler(
-    MasterSession session,
+    IMasterSession session,
     string agentVersion,
     Func<Task>? afterRescan = null,
     IProcessDataStreaming? streaming = null)
@@ -85,6 +92,23 @@ public sealed class MasterCommandHandler(
                 if (!TryParse<PortModeRequest>(payloadJson, out var request, out var error)) return error!;
                 if (!Enum.IsDefined(request!.Mode)) return CommandResponse.Error(400, "Unknown mode");
                 var result = await session.SetPortModeAsync(request.Port, request.Mode, ct).ConfigureAwait(false);
+                return CommandResponse.Ok(ParameterResponse.From(result));
+            }
+            case "sendnmt":
+            {
+                if (session is not CanOpenSession canOpen)
+                    return CommandResponse.Error(400, "sendNmt is only available on CANopen masters");
+                if (!TryParse<NmtRequest>(payloadJson, out var request, out var error)) return error!;
+                if (!Enum.IsDefined(request!.Command)) return CommandResponse.Error(400, "Unknown command");
+                var command = request.Command switch
+                {
+                    NmtRequestCommand.Start => NmtCommand.Start,
+                    NmtRequestCommand.Stop => NmtCommand.Stop,
+                    NmtRequestCommand.EnterPreOperational => NmtCommand.EnterPreOperational,
+                    NmtRequestCommand.ResetNode => NmtCommand.ResetNode,
+                    _ => NmtCommand.ResetCommunication
+                };
+                var result = await canOpen.SendNmtAsync(request.Port, command, ct).ConfigureAwait(false);
                 return CommandResponse.Ok(ParameterResponse.From(result));
             }
             case "startprocessdata":

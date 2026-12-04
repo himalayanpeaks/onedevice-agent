@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Text.Json.Serialization;
 using OneDevice.Agent.Core.Masters;
 
@@ -70,11 +70,16 @@ public sealed record MasterReport(
     int PortCount,
     bool Connected,
     string AgentVersion,
-    IReadOnlyDictionary<string, PortReport> Ports)
+    IReadOnlyDictionary<string, PortReport> Ports,
+    MasterProtocol Protocol = MasterProtocol.IoLink)
 {
     public int SchemaVersion => 1;
 
-    public static MasterReport From(MasterSession session, string agentVersion) => new(
+    /// <summary>
+    ///     State of a master. Protocol "ioLink": ports 0.. of the master. Protocol "canOpen": the "ports" are CANopen
+    ///     node-IDs ("port5" = node 5), each with <see cref="PortReport.CanOpen" />.
+    /// </summary>
+    public static MasterReport From(IMasterSession session, string agentVersion) => new(
         session.Configuration.Id.ToString(),
         session.Configuration.Name,
         session.Type.Key,
@@ -83,7 +88,9 @@ public sealed record MasterReport(
         session.IsConnected,
         agentVersion,
         // Twin property names may not contain '.', '$' or spaces: "port0", "port1", ...
-        session.Ports.ToDictionary(p => $"port{p.Port}", p => PortReport.From(p, session.GetPortStatusInfo(p.Port), session.GetPortMode(p.Port))));
+        session.Ports.ToDictionary(p => $"port{p.Port}", p => PortReport.From(p, session.GetPortStatusInfo(p.Port),
+            session.GetPortMode(p.Port)) with { CanOpen = session.GetCanOpenInfo(p.Port) }),
+        session.Type.Protocol);
 }
 
 /// <param name="State">What the agent found when it probed the port (sensor identity read or not).</param>
@@ -112,6 +119,12 @@ public sealed record PortReport(
     string? FirmwareRevision,
     string? ApplicationSpecificTag)
 {
+    /// <summary>
+    ///     CANopen node: NMT state, identity (0x1018) and TPDO mapping; null for IO-Link. For CANopen,
+    ///     <see cref="VendorId" /> / <see cref="DeviceId" /> carry vendor-ID and product code as 32-bit values.
+    /// </summary>
+    public CanOpenNodeInfo? CanOpen { get; init; }
+
     public static PortReport From(PortStatus p, PortStatusInfo? status = null, PortMode mode = PortMode.Operate) => new(
         p.Port, p.State, mode, status, p.Error,
         p.Sensor?.VendorId, p.Sensor?.DeviceId, p.Sensor?.IoLinkRevision, p.Sensor?.ProcessDataInBits,
@@ -124,11 +137,26 @@ public sealed record PortReport(
 public sealed record ParameterRequest(int Port, int Index, int Subindex = 0, string? Data = null);
 
 /// <summary>Response of readParameter / writeParameter.</summary>
-public sealed record ParameterResponse(bool Success, string? Data, int IsduError, string? Error)
+/// <param name="IsduError">IO-Link ISDU error (e.g. 0x8023); 0 for CANopen.</param>
+/// <param name="AbortCode">CANopen SDO abort code (e.g. 0x06010002 "attempt to write a read only object"); null for IO-Link.</param>
+public sealed record ParameterResponse(bool Success, string? Data, int IsduError, string? Error, uint? AbortCode = null)
 {
     public static ParameterResponse From(IsduResult r) =>
-        new(r.Success, r.Success && r.Data.Length > 0 ? r.DataHex : null, r.IsduError, r.ErrorText);
+        new(r.Success, r.Success && r.Data.Length > 0 ? r.DataHex : null, r.IsduError, r.ErrorText, r.AbortCode);
 }
+
+/// <summary>NMT commands of the direct method sendNmt (CANopen masters).</summary>
+public enum NmtRequestCommand
+{
+    Start,
+    Stop,
+    EnterPreOperational,
+    ResetNode,
+    ResetCommunication
+}
+
+/// <summary>Request of the direct method sendNmt: an NMT command for one node.</summary>
+public sealed record NmtRequest(int Port, NmtRequestCommand Command);
 
 /// <summary>Request of the direct method getEvents: events of a port after a sequence number.</summary>
 public sealed record EventsRequest(int Port, long After = 0);

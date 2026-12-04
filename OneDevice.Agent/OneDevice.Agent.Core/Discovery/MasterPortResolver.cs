@@ -1,4 +1,4 @@
-using System.Text.RegularExpressions;
+﻿using System.Text.RegularExpressions;
 using OneDevice.Agent.Core.Configuration;
 using OneDevice.Agent.Core.Masters;
 
@@ -27,7 +27,9 @@ public static partial class MasterPortResolver
         return match.Success;
     }
 
+    /// <remarks>Only masters on a COM port: a CAN adapter keeps its USB identity in the same fields, but is no COM port.</remarks>
     public static bool HasUsbIdentity(MasterConfiguration master) =>
+        MasterCatalog.Find(master.MasterType)?.ConnectionKind is not (MasterConnectionKind.Can or MasterConnectionKind.Ethernet) &&
         !string.IsNullOrEmpty(master.UsbSerialNumber) && !string.IsNullOrEmpty(master.UsbVendorId) &&
         !string.IsNullOrEmpty(master.UsbProductId);
 
@@ -85,7 +87,7 @@ public static partial class MasterPortResolver
         return uid.SameAs(registered)
             ? null
             : $"This master is registered as {master.Cloud.DpsRegistrationId}, but the selected " +
-              $"{(uid.Kind == MasterConnectionKind.Ethernet ? "address" : "port")} has master {uid.SerialNumber}. " +
+              $"{uid.Kind switch { MasterConnectionKind.Ethernet => "address", MasterConnectionKind.Can => "CAN adapter", _ => "port" }} has master {uid.SerialNumber}. " +
               "Add and register that master separately.";
     }
 

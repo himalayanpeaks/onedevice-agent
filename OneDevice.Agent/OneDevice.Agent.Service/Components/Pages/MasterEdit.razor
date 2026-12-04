@@ -1,9 +1,10 @@
-@page "/masters/new"
+﻿@page "/masters/new"
 @page "/masters/{Id:guid}"
 @using System.Text.Json
 @inject AgentRuntime Runtime
 @inject ISerialPortScanner Scanner
 @inject INetworkMasterScanner NetworkScanner
+@inject ICanAdapterScanner CanScanner
 @inject MasterDiscovery Discovery
 @inject MasterRegistrar Registrar
 @inject NavigationManager Nav
@@ -29,6 +30,9 @@
             <input type="radio" class="btn-check" name="kind" id="kindEthernet" checked="@(_kind == MasterConnectionKind.Ethernet)"
                    @onchange="() => SetKind(MasterConnectionKind.Ethernet)" />
             <label class="btn btn-outline-primary" for="kindEthernet">Ethernet</label>
+            <input type="radio" class="btn-check" name="kind" id="kindCan" checked="@(_kind == MasterConnectionKind.Can)"
+                   @onchange="() => SetKind(MasterConnectionKind.Can)" />
+            <label class="btn btn-outline-primary" for="kindCan">CAN</label>
         </div>
 
         @if (_kind == MasterConnectionKind.Ethernet)
@@ -83,6 +87,39 @@
             }
             <div class="form-text">The search asks every device in this PC's subnets for its IO-Link REST identification.</div>
         }
+        else if (_kind == MasterConnectionKind.Can)
+        {
+            <label class="form-label mt-3">CAN adapter</label>
+            <div class="input-group">
+                <select class="form-select" value="@_canAdapter" @onchange="OnCanAdapterChanged">
+                    <option value="">– select –</option>
+                    @foreach (var a in _canAdapters)
+                    {
+                        <option value="@a.HardwareId">@a.HardwareId – Ixxat @a.Description</option>
+                    }
+                    @if (!string.IsNullOrEmpty(_canAdapter) && _canAdapters.All(a => a.HardwareId != _canAdapter))
+                    {
+                        <option value="@_canAdapter">@_canAdapter (not plugged in now)</option>
+                    }
+                </select>
+                <button class="btn btn-outline-secondary" @onclick="ScanCanAdapters" title="Search again">↻</button>
+            </div>
+            @if (_canAdapters.Count == 0)
+            {
+                <div class="form-text text-warning">
+                    No Ixxat CAN adapter found. Plug it in and check that the Ixxat VCI driver is installed.
+                </div>
+            }
+
+            <label class="form-label mt-3">Bit rate</label>
+            <select class="form-select" style="max-width: 14rem" value="@_bitrate" @onchange="OnBitrateChanged">
+                @foreach (var rate in OneDevice.Master.CanOpen.Products.CanConnection.SupportedBitrates)
+                {
+                    <option value="@rate">@(rate >= 1000 ? $"{rate / 1000} Mbit/s" : $"{rate} kbit/s")</option>
+                }
+            </select>
+            <div class="form-text">All nodes on the bus use the same bit rate (CANopen default here: 250 kbit/s).</div>
+        }
         else
         {
         <label class="form-label mt-2">COM port</label>
@@ -121,14 +158,33 @@
             <option value="">– select –</option>
             @foreach (var t in MasterCatalog.All.Where(t => t.ConnectionKind == _kind))
             {
-                <option value="@t.Key">@t.DisplayName (@t.PortCount port@(t.PortCount == 1 ? "" : "s"))</option>
+                <option value="@t.Key">@t.DisplayName @(t.IsCan ? "(node-IDs 1..127)" : $"({t.PortCount} port{(t.PortCount == 1 ? "" : "s")})")</option>
             }
         </select>
 
         <label class="form-label mt-3">Name</label>
         <input class="form-control" @bind="_model.Name" placeholder="e.g. Line 3 – filling station" maxlength="64" />
 
-        @if (_type != null)
+        @if (_type?.IsCan == true)
+        {
+            <label class="form-label mt-3">CANopen node-IDs</label>
+            <div class="input-group">
+                <input class="form-control" value="@_nodesText" @onchange="OnNodesChanged" placeholder="e.g. 5, 12, 20" />
+                <button class="btn btn-outline-secondary" disabled="@(_scanningNodes || string.IsNullOrEmpty(_canAdapter))"
+                        @onclick="ScanNodesAsync">
+                    @(_scanningNodes ? "Scanning…" : "Scan nodes")
+                </button>
+            </div>
+            @if (_nodeScanMessage != null)
+            {
+                <div class="form-text @(_nodeScanFailed ? "text-warning" : "")">@_nodeScanMessage</div>
+            }
+            <div class="form-text">
+                Each node is one "port" of this master. "Scan nodes" asks node-IDs 1..127 for their identity (object
+                0x1018, read only) and takes over the nodes that answer. Nothing is written to the nodes.
+            </div>
+        }
+        else if (_type != null)
         {
             <label class="form-label mt-3">Ports with sensors</label>
             <div>
@@ -257,6 +313,106 @@
     /// <summary>IP address of an Ethernet master found by "Scan for masters" on the home page.</summary>
     [SupplyParameterFromQuery(Name = "address")] public string? FoundAddress { get; set; }
 
+    /// <summary>CAN adapter with bit rate ("HW733508@250k") found by "Scan for masters" on the home page.</summary>
+    [SupplyParameterFromQuery(Name = "can")] public string? FoundCan { get; set; }
+
+    private IReadOnlyList<CanAdapter> _canAdapters = [];
+    private string? _canAdapter;
+    private int _bitrate = OneDevice.Master.CanOpen.Products.CanConnection.DefaultBitrateKbit;
+    private string _nodesText = "";
+    private bool _scanningNodes, _nodeScanFailed;
+    private string? _nodeScanMessage;
+
+    private void ScanCanAdapters() => _canAdapters = CanScanner.Scan();
+
+    private void OnCanAdapterChanged(ChangeEventArgs e) => SelectCanAdapter(e.Value?.ToString());
+
+    private void SelectCanAdapter(string? hardwareId)
+    {
+        _canAdapter = string.IsNullOrWhiteSpace(hardwareId) ? null : hardwareId;
+        var adapter = _canAdapters.FirstOrDefault(a => a.HardwareId == _canAdapter);
+        if (adapter != null)
+        {
+            // The adapter's UID: from now on the master is found by it.
+            _model.UsbVendorId = adapter.UsbVendorId;
+            _model.UsbProductId = adapter.UsbProductId;
+            _model.UsbSerialNumber = adapter.UsbSerialNumber;
+            SetType(adapter.MasterType);
+        }
+
+        UpdateCanConnection();
+    }
+
+    private void OnBitrateChanged(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var rate)) _bitrate = rate;
+        UpdateCanConnection();
+    }
+
+    private void UpdateCanConnection() =>
+        _model.Connection = _canAdapter == null ? "" : new OneDevice.Master.CanOpen.Products.CanConnection(_canAdapter, _bitrate).ToString();
+
+    private void OnNodesChanged(ChangeEventArgs e)
+    {
+        _nodesText = e.Value?.ToString() ?? "";
+        _model.SensorPorts = ParseNodes(_nodesText);
+    }
+
+    private static List<int> ParseNodes(string text) =>
+        text.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries)
+            .Select(t => int.TryParse(t, out var n) ? n : -1)
+            .Where(n => n is >= 1 and <= 127).Distinct().Order().ToList();
+
+    private async Task ScanNodesAsync()
+    {
+        if (string.IsNullOrEmpty(_model.Connection)) return;
+        _scanningNodes = true;
+        _nodeScanMessage = $"Asking node-IDs 1..127 on {_model.Connection} …";
+        _nodeScanFailed = false;
+        try
+        {
+            // A master already running on this adapter scans over its own connection: a second client on the same
+            // bus would compete with it for the line and for the nodes' SDO answers.
+            var adapter = _model.Connection.Split('@')[0];
+            var running = Runtime.Masters.Select(m => m.Session).OfType<CanOpenSession>().FirstOrDefault(sess =>
+                sess.IsConnected && string.Equals(sess.Configuration.Connection.Split('@')[0], adapter, StringComparison.OrdinalIgnoreCase));
+            var nodes = running != null
+                ? await running.ScanNodesAsync()
+                : await CanScanner.ScanNodesAsync(_model.Connection);
+            if (nodes.Count == 0)
+            {
+                _nodeScanFailed = true;
+                _nodeScanMessage = $"No CANopen node answered at {_bitrate} kbit/s. Check the bit rate, power and termination of the bus.";
+            }
+            else
+            {
+                _model.SensorPorts = nodes.ToList();
+                _nodesText = string.Join(", ", nodes);
+                _nodeScanMessage = $"Found {nodes.Count} node{(nodes.Count == 1 ? "" : "s")}: {_nodesText}.";
+            }
+        }
+        catch (Exception ex)
+        {
+            _nodeScanFailed = true;
+            _nodeScanMessage = ex.Message;
+        }
+        finally
+        {
+            _scanningNodes = false;
+        }
+    }
+
+    // "HW733508@500k" of a stored or found master → adapter and bit rate fields.
+    private void LoadCanConnection(string connection)
+    {
+        if (OneDevice.Master.CanOpen.Products.CanConnection.TryParse(connection, out var parsed))
+        {
+            _canAdapter = parsed.Adapter;
+            _bitrate = parsed.BitrateKbit;
+        }
+        _nodesText = string.Join(", ", _model.SensorPorts.Where(n => n is >= 1 and <= 127));
+    }
+
     private MasterConfiguration _model = new() { SensorPorts = [] };
     private MasterTypeInfo? _type;
     private IReadOnlyList<SerialPortInfo> _ports = [];
@@ -315,6 +471,16 @@
             ? MasterCatalog.All.First(t => t.ConnectionKind == kind)
             : null);
         if (kind == MasterConnectionKind.Usb) ScanPorts();
+        if (kind == MasterConnectionKind.Can)
+        {
+            _model.SensorPorts = [];
+            _nodesText = "";
+            _nodeScanMessage = null;
+            ScanCanAdapters();
+            var free = _canAdapters.FirstOrDefault(a => Runtime.Configuration.Masters.All(m =>
+                !string.Equals(m.Connection.Split('@')[0], a.HardwareId, StringComparison.OrdinalIgnoreCase)));
+            SelectCanAdapter(free?.HardwareId);
+        }
     }
 
     private async Task SearchNetworkAsync()
@@ -393,6 +559,17 @@
             _network = null;
             _type = null;
             _cloud = CloudChoice.Offline;
+            if (!string.IsNullOrWhiteSpace(FoundCan))
+            {
+                // A CAN adapter picked on the home page.
+                _kind = MasterConnectionKind.Can;
+                ScanCanAdapters();
+                _model.SensorPorts = [];
+                LoadCanConnection(FoundCan.Trim());
+                SelectCanAdapter(_canAdapter);
+                return;
+            }
+
             if (!string.IsNullOrWhiteSpace(FoundAddress))
             {
                 // An Ethernet master picked on the home page: ask it who it is (serial number, vendor and product id).
@@ -427,6 +604,11 @@
             _type = MasterCatalog.Find(_model.MasterType);
             _kind = _type?.ConnectionKind ?? MasterConnectionKind.Usb;
             _cloud = ChoiceOf(_model);
+            if (_kind == MasterConnectionKind.Can)
+            {
+                ScanCanAdapters();
+                LoadCanConnection(_model.Connection);
+            }
         }
     }
 
@@ -453,8 +635,13 @@
         _type = type;
         _model.MasterType = type?.Key ?? "";
         if (type == null) return;
-        _model.SensorPorts.RemoveAll(p => p >= type.PortCount);
-        if (_model.SensorPorts.Count == 0) _model.SensorPorts.AddRange(Enumerable.Range(0, type.PortCount));
+        if (type.IsCan)
+            _model.SensorPorts.RemoveAll(p => p is < 1 or > 127); // node-IDs: entered or found by "Scan nodes"
+        else
+        {
+            _model.SensorPorts.RemoveAll(p => p >= type.PortCount);
+            if (_model.SensorPorts.Count == 0) _model.SensorPorts.AddRange(Enumerable.Range(0, type.PortCount));
+        }
         if (string.IsNullOrWhiteSpace(_model.Name)) _model.Name = type.DisplayName;
     }
 

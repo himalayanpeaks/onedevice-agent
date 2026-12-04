@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using OneDevice.Agent.Core.Cloud;
@@ -42,7 +42,8 @@ public sealed class MasterRegistrar(
     Func<MasterConfiguration, Task> saveMaster,
     ILogger<MasterRegistrar> logger,
     TimeProvider? time = null,
-    INetworkMasterScanner? networkScanner = null) : IDisposable
+    INetworkMasterScanner? networkScanner = null,
+    ICanAdapterScanner? canScanner = null) : IDisposable
 {
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _running = new();
     private readonly ConcurrentDictionary<Guid, RegistrationState> _states = new();
@@ -66,9 +67,12 @@ public sealed class MasterRegistrar(
                 Message: "The OneDevice website address is not configured (Cloud:PortalUrl)."));
 
         Set(masterId, new RegistrationState(RegistrationPhase.Starting));
-        var (found, error) = MasterCatalog.Find(master.MasterType)?.IsEthernet == true
-            ? await FindNetworkMasterAsync(master, ct).ConfigureAwait(false)
-            : FindUsbMaster(master);
+        var (found, error) = MasterCatalog.Find(master.MasterType)?.ConnectionKind switch
+        {
+            MasterConnectionKind.Ethernet => await FindNetworkMasterAsync(master, ct).ConfigureAwait(false),
+            MasterConnectionKind.Can => FindCanAdapter(master),
+            _ => FindUsbMaster(master)
+        };
         if (found == null) return Set(masterId, new RegistrationState(RegistrationPhase.Failed, Message: error));
         var (uid, connection) = found.Value;
 
@@ -108,6 +112,33 @@ public sealed class MasterRegistrar(
             return (null, $"The device on {master.Connection} reports no USB serial number, so it cannot be registered.");
         return ((new MasterUid(MasterConnectionKind.Usb, port.UsbVendorId, port.UsbProductId, port.UsbSerialNumber),
             port.PortName), null);
+    }
+
+    /// <summary>
+    ///     The CAN master's UID: the adapter's USB ids and serial number (= its hardware ID), e.g.
+    ///     "can-08d8-0014-hw733508". The nodes on the bus are the master's ports.
+    /// </summary>
+    private ((MasterUid Uid, string Connection)? Found, string? Error) FindCanAdapter(MasterConfiguration master)
+    {
+        if (canScanner == null) return (null, "CAN adapters cannot be registered by this agent.");
+        IReadOnlyList<CanAdapter> adapters;
+        try
+        {
+            adapters = canScanner.Scan();
+        }
+        catch (Exception ex)
+        {
+            return (null, $"CAN adapters could not be listed: {ex.Message}");
+        }
+
+        var name = master.UsbSerialNumber ?? master.Connection.Split('@')[0].Trim();
+        var adapter = adapters.FirstOrDefault(a => string.Equals(a.HardwareId, name, StringComparison.OrdinalIgnoreCase) ||
+                                                   string.Equals(a.UsbSerialNumber, name, StringComparison.OrdinalIgnoreCase));
+        if (adapter == null) return (null, $"CAN adapter {name} is not plugged in.");
+        if (adapter.Uid is not { } uid)
+            return (null, $"The USB ids of CAN adapter {name} are not known, so it cannot be registered.");
+        var rate = master.Connection.Contains('@') ? master.Connection[master.Connection.IndexOf('@')..] : "@250k";
+        return ((uid, adapter.HardwareId + rate), null);
     }
 
     /// <summary>The Ethernet master's UID, read from the master at the configured address.</summary>

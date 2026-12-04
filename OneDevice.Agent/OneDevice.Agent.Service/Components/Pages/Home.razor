@@ -1,4 +1,4 @@
-@page "/"
+﻿@page "/"
 @implements IDisposable
 @inject AgentRuntime Runtime
 @inject MasterRegistrar Registrar
@@ -20,7 +20,8 @@
 
 <div class="card mb-4">
     <div class="card-header"><strong>Masters connected to this PC</strong>
-        <span class="text-muted small">· USB (@string.Join(", ", MasterCatalog.All.Where(t => !t.IsEthernet).Select(t => t.DisplayName)))
+        <span class="text-muted small">· USB (@string.Join(", ", MasterCatalog.All.Where(t => t.ConnectionKind == MasterConnectionKind.Usb).Select(t => t.DisplayName))),
+            CAN (@string.Join(", ", MasterCatalog.All.Where(t => t.IsCan).Select(t => t.DisplayName)))
             and network (@string.Join(", ", MasterCatalog.All.Where(t => t.IsEthernet).Select(t => t.DisplayName)))</span>
     </div>
     <div class="card-body">
@@ -51,7 +52,7 @@
                     var configured = found.ConfiguredAs(Runtime.Configuration.Masters);
                     <tr class="@(configured != null ? "" : found.IsSupported ? "table-success" : "text-muted")">
                         <td>
-                            <span class="badge text-bg-light border">@(found.Kind == MasterConnectionKind.Usb ? "USB" : "Ethernet")</span>
+                            <span class="badge text-bg-light border">@(found.Kind switch { MasterConnectionKind.Usb => "USB", MasterConnectionKind.Can => "CAN", _ => "Ethernet" })</span>
                             @found.Connection
                             @if (found.MacAddress != null) { <div class="small text-muted">MAC @found.MacAddress</div> }
                         </td>
@@ -114,7 +115,7 @@
             <a class="btn btn-sm btn-outline-secondary" href="masters/@master.Id">Edit</a>
             <button class="btn btn-sm btn-outline-primary" disabled="@(session?.IsConnected != true || _busy.Contains(master.Id))"
                     @onclick="() => RescanAsync(master.Id)">
-                @(_busy.Contains(master.Id) ? "Scanning…" : "Rescan ports")
+                @(_busy.Contains(master.Id) ? "Scanning…" : type?.IsCan == true ? "Rescan nodes" : "Rescan ports")
             </button>
         </div>
         <div class="card-body">
@@ -126,14 +127,21 @@
             <table class="table table-sm align-middle mb-3">
                 <thead>
                 <tr>
-                    <th>Port</th><th>State</th><th>Sensor</th><th>Vendor / Device ID</th><th>Serial</th><th>HW / FW</th><th>IO-Link</th>
+                    @if (type?.IsCan == true)
+                    {
+                        <th>Node</th><th>State</th><th>Device</th><th>Vendor-ID / Product code</th><th>Serial</th><th>HW / SW</th><th>NMT</th>
+                    }
+                    else
+                    {
+                        <th>Port</th><th>State</th><th>Sensor</th><th>Vendor / Device ID</th><th>Serial</th><th>HW / FW</th><th>IO-Link</th>
+                    }
                 </tr>
                 </thead>
                 <tbody>
                 @foreach (var port in session?.Ports ?? master.SensorPorts.Select(p => new PortStatus(p, PortState.NotProbed)).ToList())
                 {
                     <tr>
-                        <td>@(port.Port + 1)</td>
+                        <td>@(type?.IsCan == true ? port.Port : port.Port + 1)</td>
                         <td><PortStateBadge State="port.State" Error="@port.Error" /></td>
                         <td>
                             @if (port.Sensor is { } s)
@@ -142,10 +150,10 @@
                                 <div class="small text-muted">@s.ProductText · @s.ProductId</div>
                             }
                         </td>
-                        <td>@(port.Sensor is { } i ? $"{i.VendorId} / {i.DeviceId}" : "")</td>
+                        <td>@(port.Sensor is not { } i ? "" : type?.IsCan == true ? $"0x{(uint)i.VendorId:X8} / 0x{(uint)i.DeviceId:X8}" : $"{i.VendorId} / {i.DeviceId}")</td>
                         <td>@port.Sensor?.SerialNumber</td>
                         <td>@(port.Sensor is { } h ? $"{h.HardwareRevision} / {h.FirmwareRevision}" : "")</td>
-                        <td>@port.Sensor?.IoLinkRevision</td>
+                        <td>@(type?.IsCan == true ? session?.GetCanOpenInfo(port.Port)?.NmtState : port.Sensor?.IoLinkRevision)</td>
                     </tr>
                 }
                 </tbody>
@@ -154,7 +162,7 @@
             @if (session?.LatestProcessData is { } pd)
             {
                 <div class="d-flex gap-4 flex-wrap small">
-                    <div><span class="text-muted">Process data (port @(pd.Port + 1)):</span> <code>@pd.DataHex</code></div>
+                    <div><span class="text-muted">Process data (@(type?.IsCan == true ? $"node {pd.Port}, TPDOs" : $"port {pd.Port + 1}")):</span> <code>@pd.DataHex</code></div>
                     <div><span class="text-muted">valid:</span> @(pd.IsValid?.ToString() ?? "not reported by master")</div>
                     <div><span class="text-muted">changed:</span> @pd.Timestamp.ToLocalTime().ToString("HH:mm:ss.fff")</div>
                     <div>
@@ -193,10 +201,12 @@
     private Task ScanAsync() => Discovery.ScanAsync();
 
     /// <summary>"Add master" with this master's port or address already filled in.</summary>
-    private static string AddUrl(FoundMaster found) =>
-        found.Kind == MasterConnectionKind.Usb
-            ? $"masters/new?port={Uri.EscapeDataString(found.Connection)}"
-            : $"masters/new?address={Uri.EscapeDataString(found.Connection)}";
+    private static string AddUrl(FoundMaster found) => found.Kind switch
+    {
+        MasterConnectionKind.Usb => $"masters/new?port={Uri.EscapeDataString(found.Connection)}",
+        MasterConnectionKind.Can => $"masters/new?can={Uri.EscapeDataString(found.Connection)}",
+        _ => $"masters/new?address={Uri.EscapeDataString(found.Connection)}"
+    };
 
     private async Task RescanAsync(Guid id)
     {

@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -69,8 +69,19 @@ public sealed class RegistrationClient(HttpClient http, Uri? portalUrl) : IRegis
             }, Json, ct).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.BadRequest)
         {
-            var problem = await response.Content.ReadFromJsonAsync<ErrorBody>(Json, ct).ConfigureAwait(false);
-            throw new InvalidOperationException($"The website refused the registration: {problem?.Error ?? "invalid request"}");
+            // The body may be empty or not JSON (e.g. an older website that does not know this kind of master).
+            var text = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            string? reason = null;
+            try
+            {
+                reason = string.IsNullOrWhiteSpace(text) ? null : JsonSerializer.Deserialize<ErrorBody>(text, Json)?.Error;
+            }
+            catch (JsonException)
+            {
+            }
+
+            throw new InvalidOperationException(
+                $"The website refused the registration: {reason ?? $"invalid request ({uid.ConnectionName} masters may not be supported by this website version)"}");
         }
 
         response.EnsureSuccessStatusCode();

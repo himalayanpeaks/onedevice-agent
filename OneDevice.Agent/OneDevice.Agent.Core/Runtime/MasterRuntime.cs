@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Discovery;
@@ -26,6 +26,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
     private Task? _loop;
 
     private readonly ISerialPortScanner? _scanner;
+    private readonly ICanAdapterScanner? _canScanner;
     private readonly INetworkMasterScanner? _networkScanner;
     private DateTimeOffset _nextNetworkSearch = DateTimeOffset.MinValue;
 
@@ -40,10 +41,13 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
     ///     Checks that the Ethernet master at the configured address is this master (by serial number) and looks for it
     ///     when it moved to another address. Without one the configured address is used as is.
     /// </param>
-    public MasterRuntime(MasterSession session, ICloudConnector cloud, string agentVersion, ILogger logger,
-        TimeProvider? time = null, ISerialPortScanner? scanner = null, INetworkMasterScanner? networkScanner = null)
+    /// <param name="canScanner">Finds the CAN adapter of a CANopen master (presence, hardware ID).</param>
+    public MasterRuntime(IMasterSession session, ICloudConnector cloud, string agentVersion, ILogger logger,
+        TimeProvider? time = null, ISerialPortScanner? scanner = null, INetworkMasterScanner? networkScanner = null,
+        ICanAdapterScanner? canScanner = null)
     {
         _scanner = scanner;
+        _canScanner = canScanner;
         _networkScanner = networkScanner;
         Session = session;
         Cloud = cloud;
@@ -87,7 +91,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         _ = Task.Run(() => ReportAsync(_stop.Token, onlyIfChanged: true));
     }
 
-    public MasterSession Session { get; }
+    public IMasterSession Session { get; }
     public ICloudConnector Cloud { get; }
 
     /// <summary>Whether process data is streamed to the cloud right now (started and renewed by the website).</summary>
@@ -220,8 +224,63 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         }
     }
 
-    private Task<bool> FindMasterAsync(CancellationToken ct) =>
-        Session.Type.IsEthernet ? FindNetworkMasterAsync(ct) : Task.FromResult(FindPort());
+    private Task<bool> FindMasterAsync(CancellationToken ct) => Session.Type.ConnectionKind switch
+    {
+        MasterConnectionKind.Ethernet => FindNetworkMasterAsync(ct),
+        MasterConnectionKind.Can => Task.FromResult(FindCanAdapter()),
+        _ => Task.FromResult(FindPort())
+    };
+
+    /// <summary>
+    ///     CAN master: its adapter (by USB serial number = hardware ID, or the adapter named in the connection) must be
+    ///     plugged in. The connection is pointed at the adapter's hardware ID, keeping the bit rate.
+    /// </summary>
+    internal bool FindCanAdapter()
+    {
+        if (_canScanner == null) return true;
+        var master = Session.Configuration;
+        IReadOnlyList<CanAdapter> adapters;
+        try
+        {
+            adapters = _canScanner.Scan();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Master {Name}: CAN adapters could not be listed", master.Name);
+            Session.ReportUnavailable($"CAN adapters could not be listed: {ex.Message}");
+            return false;
+        }
+
+        var adapter = FindAdapter(master, adapters);
+        if (adapter == null)
+        {
+            Session.ReportUnavailable(
+                $"CAN adapter {master.UsbSerialNumber ?? master.Connection.Split('@')[0]} is not plugged in.");
+            return false;
+        }
+
+        var rate = master.Connection.Contains('@') ? master.Connection[master.Connection.IndexOf('@')..] : "@250k";
+        var connection = adapter.HardwareId + rate;
+        if (!string.Equals(connection, master.Connection, StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogInformation("Master {Name}: CAN adapter {Adapter} ({Connection})", master.Name, adapter.HardwareId,
+                connection);
+            master.Connection = connection;
+        }
+
+        return true;
+    }
+
+    private static CanAdapter? FindAdapter(Configuration.MasterConfiguration master, IReadOnlyList<CanAdapter> adapters)
+    {
+        if (!string.IsNullOrEmpty(master.UsbSerialNumber))
+            return adapters.FirstOrDefault(a =>
+                string.Equals(a.UsbSerialNumber, master.UsbSerialNumber, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(a.HardwareId, master.UsbSerialNumber, StringComparison.OrdinalIgnoreCase));
+        var name = master.Connection.Split('@')[0].Trim();
+        return adapters.FirstOrDefault(a => string.Equals(a.HardwareId, name, StringComparison.OrdinalIgnoreCase)) ??
+               (int.TryParse(name, out var index) && index >= 0 && index < adapters.Count ? adapters[index] : null);
+    }
 
     /// <summary>
     ///     Ethernet master with a known serial number: checks that the device at the configured address is this master,
@@ -280,17 +339,36 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         return true;
     }
 
-    private bool WatchesUsbPresence =>
-        !Session.Type.IsEthernet && _scanner != null && MasterPortResolver.HasUsbIdentity(Session.Configuration);
+    private bool WatchesUsbPresence => Session.Type.IsCan
+        ? _canScanner != null
+        : !Session.Type.IsEthernet && _scanner != null && MasterPortResolver.HasUsbIdentity(Session.Configuration);
 
     /// <summary>
     ///     A connected USB master whose USB device is gone (unplugged, USB hub off) is closed at once, so the cloud shows
     ///     it as not connected. The status reads of the session notice a master that stops answering, too, but only
-    ///     after <see cref="MasterSession.MasterLostAfter" /> and only when the driver reports an error.
+    ///     after <see cref="IMasterSession.MasterLostAfter" /> and only when the driver reports an error.
     /// </summary>
     internal async Task CheckPresenceAsync()
     {
         if (!WatchesUsbPresence) return;
+        if (Session.Type.IsCan)
+        {
+            IReadOnlyList<CanAdapter> adapters;
+            try
+            {
+                adapters = _canScanner!.Scan();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Master {Name}: CAN adapters could not be listed", Session.Configuration.Name);
+                return;
+            }
+
+            if (FindAdapter(Session.Configuration, adapters) == null)
+                await Session.MarkLostAsync("The CAN adapter is not plugged in any more.").ConfigureAwait(false);
+            return;
+        }
+
         IReadOnlyList<SerialPortInfo> ports;
         try
         {

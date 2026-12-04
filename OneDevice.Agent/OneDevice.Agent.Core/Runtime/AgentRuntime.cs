@@ -1,5 +1,6 @@
-using System.Reflection;
+﻿using System.Reflection;
 using Microsoft.Extensions.Logging;
+using OneDevice.Master.CanOpen.Products;
 using OneDevice.Master.IoLink.Products;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Configuration;
@@ -17,8 +18,13 @@ public sealed class AgentRuntime(
     Func<MasterTypeInfo, IMasterHAL>? halFactory = null,
     Func<CloudConfiguration, ICloudConnector>? cloudFactory = null,
     ISerialPortScanner? scanner = null,
-    INetworkMasterScanner? networkScanner = null) : IAsyncDisposable
+    INetworkMasterScanner? networkScanner = null,
+    Func<MasterTypeInfo, ICanOpenMasterHAL>? canOpenHalFactory = null,
+    ICanAdapterScanner? canScanner = null) : IAsyncDisposable
 {
+    private readonly Func<MasterTypeInfo, ICanOpenMasterHAL> _canOpenHalFactory =
+        canOpenHalFactory ?? MasterCatalog.CreateCanOpenHal;
+
     private readonly Func<CloudConfiguration, ICloudConnector> _cloudFactory = cloudFactory ?? (c =>
         c.Mode == CloudMode.Offline
             ? new OfflineCloudConnector()
@@ -123,12 +129,28 @@ public sealed class AgentRuntime(
         var type = MasterCatalog.Find(master.MasterType);
         if (type == null) return "Please select the master type.";
         if (string.IsNullOrWhiteSpace(master.Connection))
-            return type.IsEthernet ? "Please enter the master's IP address." : "Please select the COM port.";
+            return type.ConnectionKind switch
+            {
+                MasterConnectionKind.Ethernet => "Please enter the master's IP address.",
+                MasterConnectionKind.Can => "Please select the CAN adapter.",
+                _ => "Please select the COM port."
+            };
         if (type.IsEthernet && !type.CreateConnectionValidator().Validate(master.Connection.Trim()))
             return $"“{master.Connection}” is not an IP address (e.g. 192.168.1.10 or 192.168.1.10:4840).";
-        if (master.SensorPorts.Count == 0) return "Please select at least one sensor port.";
-        if (master.SensorPorts.Any(p => p < 0 || p >= type.PortCount))
-            return $"{type.DisplayName} has port(s) 1..{type.PortCount}.";
+        if (type.IsCan && !type.CreateConnectionValidator().Validate(master.Connection.Trim()))
+            return $"“{master.Connection}” is not a CAN adapter with bit rate (e.g. HW733508@250k).";
+        if (type.IsCan)
+        {
+            if (master.SensorPorts.Count == 0) return "Please enter at least one CANopen node-ID.";
+            if (master.SensorPorts.Any(p => p is < 1 or > CanOpenMaster.MaxNodeId)) return "Node-IDs are 1..127.";
+        }
+        else
+        {
+            if (master.SensorPorts.Count == 0) return "Please select at least one sensor port.";
+            if (master.SensorPorts.Any(p => p < 0 || p >= type.PortCount))
+                return $"{type.DisplayName} has port(s) 1..{type.PortCount}.";
+        }
+
         if (master.TelemetryIntervalSeconds is < 1 or > 3600) return "Telemetry interval must be 1..3600 s.";
         if (MasterPortResolver.CheckRegistrationMatches(master) is { } mismatch) return mismatch;
         foreach (var other in _config.Masters.Where(m => m.Id != master.Id))
@@ -139,6 +161,15 @@ public sealed class AgentRuntime(
                 string.Equals(other.NetworkSerialNumber, master.NetworkSerialNumber, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(other.MasterType, master.MasterType, StringComparison.OrdinalIgnoreCase))
                 return $"Master {master.NetworkSerialNumber} is already configured as “{other.Name}”.";
+            // One CAN adapter carries one bus: all its nodes belong to one master.
+            if (type.IsCan && MasterCatalog.Find(other.MasterType)?.IsCan == true)
+            {
+                if (string.Equals(AdapterOf(other.Connection), AdapterOf(master.Connection), StringComparison.OrdinalIgnoreCase))
+                    return $"The CAN adapter {AdapterOf(master.Connection)} is already used by “{other.Name}”. " +
+                           "Add the node-IDs there.";
+                continue;
+            }
+
             if (MasterPortResolver.HasUsbIdentity(master) && MasterPortResolver.HasUsbIdentity(other))
             {
                 if (string.Equals(other.UsbSerialNumber, master.UsbSerialNumber, StringComparison.OrdinalIgnoreCase) &&
@@ -160,6 +191,8 @@ public sealed class AgentRuntime(
             _ => null
         };
     }
+
+    private static string AdapterOf(string connection) => connection.Split('@')[0].Trim();
 
     public async ValueTask DisposeAsync()
     {
@@ -183,10 +216,12 @@ public sealed class AgentRuntime(
             return;
         }
 
-        IMasterHAL hal;
+        IMasterSession session;
         try
         {
-            hal = _halFactory(type);
+            session = type.IsCan
+                ? new CanOpenSession(master, type, _canOpenHalFactory(type), loggerFactory.CreateLogger<CanOpenSession>())
+                : new MasterSession(master, type, _halFactory(type), loggerFactory.CreateLogger<MasterSession>());
         }
         catch (Exception ex)
         {
@@ -195,9 +230,9 @@ public sealed class AgentRuntime(
             return;
         }
 
-        var session = new MasterSession(master, type, hal, loggerFactory.CreateLogger<MasterSession>());
         var runtime = new MasterRuntime(session, _cloudFactory(master.Cloud), AgentVersion,
-            loggerFactory.CreateLogger<MasterRuntime>(), scanner: scanner, networkScanner: networkScanner);
+            loggerFactory.CreateLogger<MasterRuntime>(), scanner: scanner, networkScanner: networkScanner,
+            canScanner: canScanner);
         runtime.Changed += (_, _) => RaiseChanged();
         lock (_runtimes) _runtimes[master.Id] = runtime;
         runtime.Start();

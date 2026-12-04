@@ -1,13 +1,13 @@
-using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OneDevice.Agent.Core.Configuration;
 using OneDevice.Agent.Core.Masters;
 
 namespace OneDevice.Agent.Core.Discovery;
 
-/// <summary>A master found by "Scan for masters": plugged in by USB or answering on the network.</summary>
-/// <param name="Kind">USB or Ethernet.</param>
-/// <param name="Connection">COM port ("COM3") or IP address ("169.254.8.1").</param>
+/// <summary>A master found by "Scan for masters": plugged in by USB, a CAN adapter, or answering on the network.</summary>
+/// <param name="Kind">USB, CAN or Ethernet.</param>
+/// <param name="Connection">COM port ("COM3"), CAN adapter with bit rate ("HW733508@250k") or IP address ("169.254.8.1").</param>
 /// <param name="Description">What the master calls itself, e.g. "Comtrol (Pepperl+Fuchs Comtrol) ICE2-8IOL-G65L-V1D".</param>
 /// <param name="SerialNumber">USB serial number or the serial number the Ethernet master reports, if known.</param>
 /// <param name="MasterType">Recognised master model, null for an IO-Link master the agent does not support.</param>
@@ -31,6 +31,12 @@ public sealed record FoundMaster(
     public static FoundMaster FromUsb(SerialPortInfo port) =>
         new(MasterConnectionKind.Usb, port.PortName, port.Description, port.UsbSerialNumber, port.MasterType,
             port.MasterType?.PortCount);
+
+    /// <summary>A CAN adapter: Connection is its hardware ID with the default bit rate ("HW733508@250k").</summary>
+    public static FoundMaster FromCan(CanAdapter adapter) =>
+        new(MasterConnectionKind.Can, $"{adapter.HardwareId}@{OneDevice.Master.CanOpen.Products.CanConnection.DefaultBitrateKbit}k",
+            $"Ixxat {adapter.Description}", adapter.UsbSerialNumber ?? adapter.HardwareId, adapter.MasterType, null,
+            FirmwareRevision: adapter.HardwareVersion);
 
     public static FoundMaster FromNetwork(NetworkMasterInfo info) =>
         new(MasterConnectionKind.Ethernet, info.Address, info.Description, info.SerialNumber, info.MasterType,
@@ -58,8 +64,8 @@ public sealed record FoundMaster(
     private string? SerialOf(MasterConfiguration master) =>
         Kind == MasterConnectionKind.Ethernet ? master.NetworkSerialNumber : master.UsbSerialNumber;
 
-    // "192.168.1.10:4840" → "192.168.1.10"; COM ports have no colon.
-    private static string HostOf(string connection) => connection.Split(':')[0].Trim();
+    // "192.168.1.10:4840" → "192.168.1.10", "HW733508@250k" → "HW733508"; COM ports have neither.
+    private static string HostOf(string connection) => connection.Split(':', '@')[0].Trim();
 }
 
 /// <summary>
@@ -69,7 +75,8 @@ public sealed record FoundMaster(
 public sealed class MasterDiscovery(
     ISerialPortScanner serialScanner,
     INetworkMasterScanner networkScanner,
-    ILogger<MasterDiscovery>? logger = null)
+    ILogger<MasterDiscovery>? logger = null,
+    ICanAdapterScanner? canScanner = null)
 {
     private readonly ILogger _logger = logger ?? NullLogger<MasterDiscovery>.Instance;
     private readonly object _lock = new();
@@ -120,6 +127,7 @@ public sealed class MasterDiscovery(
     {
         var errors = new List<string>();
         var usb = Task.Run(() => serialScanner.Scan(), ct);
+        var can = Task.Run(() => canScanner?.Scan() ?? [], ct);
         var network = networkScanner.ScanAsync(ct);
 
         var found = new List<FoundMaster>();
@@ -132,6 +140,16 @@ public sealed class MasterDiscovery(
         {
             _logger.LogWarning(ex, "Scanning the COM ports failed");
             errors.Add($"USB masters could not be listed: {ex.Message}");
+        }
+
+        try
+        {
+            found.AddRange((await can.ConfigureAwait(false)).Select(FoundMaster.FromCan));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Listing the CAN adapters failed");
+            errors.Add($"CAN adapters could not be listed: {ex.Message}");
         }
 
         try

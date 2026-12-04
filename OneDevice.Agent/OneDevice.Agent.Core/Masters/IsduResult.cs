@@ -1,4 +1,4 @@
-namespace OneDevice.Agent.Core.Masters;
+﻿namespace OneDevice.Agent.Core.Masters;
 
 /// <summary>Outcome of one ISDU (acyclic parameter) read or write.</summary>
 /// <param name="Success">True when the device accepted the request.</param>
@@ -11,8 +11,11 @@ public sealed record IsduResult(bool Success, byte[] Data, byte ErrorCode, byte 
     /// <summary>Combined ISDU error, e.g. 0x8011; 0 when none.</summary>
     public int IsduError => ErrorCode << 8 | AdditionalCode;
 
-    /// <summary>Human readable error (IO-Link spec, ISDU error types), or null on success.</summary>
-    public string? ErrorText => Success ? null : DescribeIsduError(IsduError) ?? Status;
+    /// <summary>CANopen: SDO abort code of a failed transfer (e.g. 0x06010002 "read only"); null for IO-Link.</summary>
+    public uint? AbortCode { get; init; }
+
+    /// <summary>Human readable error (IO-Link ISDU error, CANopen SDO abort), or null on success.</summary>
+    public string? ErrorText => Success ? null : AbortCode != null ? Status : DescribeIsduError(IsduError) ?? Status;
 
     public string DataHex => Convert.ToHexString(Data);
 
