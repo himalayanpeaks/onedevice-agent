@@ -220,9 +220,11 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
         {
             var capabilities = await GetJsonAsync($"http://{host}:{RestPort}/iolink/v1/masters/1/capabilities", ct)
                 .ConfigureAwait(false);
-            return Parse(host, identification, capabilities, mac) with
+            // EtherNet/IP ids when the master announced itself, otherwise the ids of its REST identification (Lift).
+            var parsed = Parse(host, identification, capabilities, mac);
+            return parsed with
             {
-                VendorId = eip?.VendorIdHex, ProductId = eip?.ProductCodeHex
+                VendorId = eip?.VendorIdHex ?? parsed.VendorId, ProductId = eip?.ProductCodeHex ?? parsed.ProductId
             };
         }
 
@@ -253,11 +255,23 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
         var product = Text(identification["productName"]) ?? Text(identification["masterType"]);
         var serial = Text(identification["serialNumber"]);
         var firmware = Text(identification["firmwareRevision"]) ?? Text(identification["softwareRevision"]);
-        var ports = int.TryParse(capabilities?["numberOfPorts"]?.ToString(), out var n) && n > 0 ? n : (int?)null;
+        var ports = PortCountOf(capabilities) ?? PortCountOf(identification);
+        // Vendor / product id (4 hex digits) when the master reports them over REST (the Lift master does).
+        var vendorId = HexId(identification["vendorId"]);
+        var productId = HexId(identification["productId"]);
         var isComtrol = vendor?.Contains("comtrol", StringComparison.OrdinalIgnoreCase) == true || IsComtrolMac(mac);
-        return new NetworkMasterInfo(address, mac, vendor, product, serial, firmware, ports,
-            isComtrol ? MasterCatalog.ComtrolEthernet : null);
+        var isLift = string.Equals(vendorId, MasterCatalog.LiftVendorId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(vendor, MasterCatalog.LiftVendorName, StringComparison.OrdinalIgnoreCase);
+        var type = isComtrol ? MasterCatalog.ComtrolEthernet : isLift ? MasterCatalog.LiftEthernet : null;
+        return new NetworkMasterInfo(address, mac, vendor, product, serial, firmware, ports, type, vendorId, productId);
     }
+
+    private static int? PortCountOf(JsonNode? node) =>
+        int.TryParse(node?["numberOfPorts"]?.ToString(), out var n) && n > 0 ? n : null;
+
+    /// <summary>A 4-digit hex id in upper case ("4C46"), null when missing or not 4 hex digits.</summary>
+    private static string? HexId(JsonNode? node) =>
+        Text(node) is { Length: 4 } s && s.All(Uri.IsHexDigit) ? s.ToUpperInvariant() : null;
 
     // ---------------------------------------------------------------- EtherNet/IP ListIdentity
 

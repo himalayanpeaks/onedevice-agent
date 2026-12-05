@@ -2,6 +2,7 @@
 using OneDevice.Master.CanOpen.Products;
 using OneDevice.Master.IoLink.Products;
 using OneDevice.Master.IoLink.Products.Comtrol;
+using OneDevice.Master.IoLink.Products.LiftEthernet;
 
 namespace OneDevice.Agent.Core.Masters;
 
@@ -81,6 +82,19 @@ public static class MasterCatalog
             MasterConnectionKind.Ethernet);
 
     /// <summary>
+    ///     Lift Ethernet IO-Link master (STM32H753 + MAX14819), 2 ports, REST API (IO-Link JSON Integration subset).
+    ///     Connection = "ip" or "ip:httpPort". The master reports its own vendor/product id (<see cref="LiftVendorId" />,
+    ///     product 0001 = eval board) and the STM32 UID as serial number, e.g. UID eth-4c46-0001-3130….
+    /// </summary>
+    public static readonly MasterTypeInfo LiftEthernet =
+        new("LiftEthernet", "Lift Ethernet IO-Link Master", LiftEthernetMaster.DefaultNumberOfPorts, null, null,
+            MasterConnectionKind.Ethernet);
+
+    /// <summary>Vendor id ("LF") and vendor name the Lift master reports in its REST identification.</summary>
+    public const string LiftVendorId = "4C46";
+    public const string LiftVendorName = "Lift";
+
+    /// <summary>
     ///     CANopen devices on an Ixxat CAN adapter (USB-to-CAN, USB-to-CAN FD). One "port" per CANopen node-ID
     ///     (1..127); the adapter is found by the Ixxat VCI driver, not as a COM port.
     /// </summary>
@@ -91,7 +105,7 @@ public static class MasterCatalog
     /// <summary>USB vendor id of Ixxat / HMS adapters (hex, upper case).</summary>
     public const string IxxatUsbVendorId = "08D8";
 
-    public static IReadOnlyList<MasterTypeInfo> All { get; } = [TmgUsbV2, ComtrolEthernet, IxxatCanOpen];
+    public static IReadOnlyList<MasterTypeInfo> All { get; } = [TmgUsbV2, ComtrolEthernet, LiftEthernet, IxxatCanOpen];
 
     public static MasterTypeInfo? Find(string? key) =>
         All.FirstOrDefault(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase));
@@ -115,6 +129,7 @@ public static class MasterCatalog
     {
         "TmgUsbV2" => new TmgMaster2 { ProcessDataReadDelayMs = 50 },
         "ComtrolEthernet" => new ComtrolMaster(type.PortCount) { ProcessDataReadDelayMs = 50 },
+        "LiftEthernet" => new LiftEthernetMaster(null, type.PortCount) { ProcessDataReadDelayMs = 50 },
         _ => throw new NotSupportedException($"Master type '{type.Key}' is not supported.")
     };
 }
