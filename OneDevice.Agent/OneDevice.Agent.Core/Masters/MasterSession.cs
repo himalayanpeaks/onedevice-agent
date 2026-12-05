@@ -37,6 +37,14 @@ public sealed record ProcessDataSample(int Port, byte[] Data, bool? IsValid, Dat
 public sealed class MasterSession : IMasterSession
 {
     private readonly IMasterHAL _hal;
+
+    /// <summary>
+    ///     The same HAL when it talks over the network (Ethernet masters): its calls are awaited, and cancelling the
+    ///     token ends a request to a master that stopped answering. Null for USB masters, whose blocking driver calls
+    ///     run on a thread-pool thread (<see cref="RunHal{T}" />).
+    /// </summary>
+    private readonly IMasterHALAsync? _asyncHal;
+
     private readonly ILogger _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly LatestValueThrottle<ProcessDataSample> _throttle;
@@ -69,6 +77,7 @@ public sealed class MasterSession : IMasterSession
         Configuration = configuration;
         Type = type;
         _hal = hal;
+        _asyncHal = hal as IMasterHALAsync;
         _logger = logger ?? NullLogger.Instance;
         _time = time ?? TimeProvider.System;
         _ports = ConfiguredPorts().ToDictionary(p => p, p => new PortStatus(p, PortState.NotProbed));
@@ -148,8 +157,10 @@ public sealed class MasterSession : IMasterSession
         try
         {
             if (IsConnected) return true;
-            var result = await Task.Run(() => _hal.Open(Configuration.Connection, Type.CreateConnectionValidator()), ct)
-                .ConfigureAwait(false);
+            var validator = Type.CreateConnectionValidator();
+            var result = _asyncHal != null
+                ? await _asyncHal.OpenAsync(Configuration.Connection, validator, ct).ConfigureAwait(false)
+                : await Task.Run(() => _hal.Open(Configuration.Connection, validator), ct).ConfigureAwait(false);
             IsConnected = result == OneDevice.Module.Definition.ConnectionError.NoError;
             LastError = IsConnected ? null : $"Cannot open {Type.DisplayName} on {Configuration.Connection}: {result}";
             if (!IsConnected) _logger.LogWarning("{Error}", LastError);
@@ -184,7 +195,7 @@ public sealed class MasterSession : IMasterSession
             foreach (var port in ConfiguredPorts())
             {
                 ct.ThrowIfCancellationRequested();
-                results[port] = await Task.Run(() => ProbePort(port), ct).ConfigureAwait(false);
+                results[port] = await RunHal(() => ProbePortAsync(port, ct), ct).ConfigureAwait(false);
             }
 
             lock (_stateLock) _ports = results;
@@ -206,12 +217,12 @@ public sealed class MasterSession : IMasterSession
         {
             if (!IsConnected) return IsduResult.Failed("Master not connected");
             if (!IsConfiguredPort(port)) return IsduResult.Failed($"Port {port} is not configured");
-            return await Task.Run(() =>
+            return await RunHal(async () =>
             {
                 SelectPort(port);
                 try
                 {
-                    return Read(index, subindex);
+                    return await ReadIsduAsync(index, subindex, ct).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -235,11 +246,24 @@ public sealed class MasterSession : IMasterSession
             if (!IsConnected) return IsduResult.Failed("Master not connected");
             if (!IsConfiguredPort(port)) return IsduResult.Failed($"Port {port} is not configured");
             if (data.Length is 0 or > 232) return IsduResult.Failed("Write data must be 1..232 bytes");
-            return await Task.Run(() =>
+            return await RunHal(async () =>
             {
                 SelectPort(port);
-                var status = _hal.WriteRecord(index, subindex, data, out var errorCode, out var additionalCode);
-                RestoreStreamingPort();
+                t_eInternal_Return_Codes status;
+                byte errorCode, additionalCode;
+                try
+                {
+                    if (_asyncHal != null)
+                    {
+                        var r = await _asyncHal.WriteRecordAsync(index, subindex, data, ct).ConfigureAwait(false);
+                        (status, errorCode, additionalCode) = (r.Status, r.ErrorCode, r.AdditionalCode);
+                    }
+                    else status = _hal.WriteRecord(index, subindex, data, out errorCode, out additionalCode);
+                }
+                finally
+                {
+                    RestoreStreamingPort();
+                }
                 var ok = status == t_eInternal_Return_Codes.RETURN_OK && errorCode == 0;
                 _logger.LogInformation("Write port {Port} index {Index}.{Subindex} ({Length} bytes): {Status}",
                     port, index, subindex, data.Length, ok ? "OK" : $"{status} 0x{errorCode:X2}{additionalCode:X2}");
@@ -269,14 +293,14 @@ public sealed class MasterSession : IMasterSession
                 else _dataStorageDisabled.Add(port);
             }
 
-            var status = await Task.Run(() =>
+            var status = await RunHal(async () =>
             {
                 // A port in SIO mode or switched off has no Data Storage: the setting applies when it is IO-Link again.
                 if (!GetPortMode(port).IsIoLink()) return t_eInternal_Return_Codes.RETURN_OK;
                 SelectPort(port);
                 try
                 {
-                    return ApplyPortMode(port);
+                    return await ApplyPortModeAsync(port, ct).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -316,14 +340,35 @@ public sealed class MasterSession : IMasterSession
                 _portModes[port] = mode;
             }
 
-            var status = await Task.Run(() =>
+            t_eInternal_Return_Codes status;
+            try
             {
-                _hal.StopProcessDataAnnouncer();
-                SelectPort(port);
-                var applied = ApplyPortMode(port);
-                StartStreamingPort();
-                return applied;
-            }, ct).ConfigureAwait(false);
+                status = await RunHal(async () =>
+                {
+                    _hal.StopProcessDataAnnouncer();
+                    SelectPort(port);
+                    try
+                    {
+                        return await ApplyPortModeAsync(port, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Back to the previous mode before streaming restarts: it streams ports in OPERATE.
+                        lock (_stateLock) _portModes[port] = before;
+                        throw;
+                    }
+                    finally
+                    {
+                        StartStreamingPort();
+                    }
+                }, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Also when cancelled before the HAL call started.
+                lock (_stateLock) _portModes[port] = before;
+                throw;
+            }
             var ok = status == t_eInternal_Return_Codes.RETURN_OK;
             if (!ok)
                 lock (_stateLock) _portModes[port] = before;
@@ -442,19 +487,31 @@ public sealed class MasterSession : IMasterSession
         ResetPortState();
     }
 
-    private PortStatus ProbePort(int port)
+    /// <summary>
+    ///     Runs a HAL operation written with the async helpers below. With an async HAL it is awaited directly (the
+    ///     network calls are awaited and cancellable). With a sync HAL the helpers block, so the operation runs on a
+    ///     thread-pool thread, as one unit.
+    /// </summary>
+    private Task<T> RunHal<T>(Func<Task<T>> operation, CancellationToken ct) =>
+        _asyncHal != null ? operation() : Task.Run(operation, ct);
+
+    /// <summary>A cancellation the caller asked for (not a timeout or error inside the HAL).</summary>
+    private static bool IsCancellation(Exception ex, CancellationToken ct) =>
+        ex is OperationCanceledException && ct.IsCancellationRequested;
+
+    private async Task<PortStatus> ProbePortAsync(int port, CancellationToken ct)
     {
         try
         {
             _hal.SensorPortNumber = port;
             var portMode = GetPortMode(port);
-            var mode = ApplyPortMode(port);
+            var mode = await ApplyPortModeAsync(port, ct).ConfigureAwait(false);
             if (mode != t_eInternal_Return_Codes.RETURN_OK)
                 return new PortStatus(port, PortState.Error, Error: $"Port could not be switched to {portMode}: {mode}");
             // Digital I/O or switched off: no IO-Link communication, so no identity to read.
             if (!portMode.IsIoLink()) return new PortStatus(port, PortState.Empty);
 
-            var page = Read(StandardIndex.DirectParameterPage1, 0);
+            var page = await ReadIsduAsync(StandardIndex.DirectParameterPage1, 0, ct).ConfigureAwait(false);
             if (!page.Success)
                 return new PortStatus(port, PortState.Empty, Error: page.ErrorText);
 
@@ -464,21 +521,21 @@ public sealed class MasterSession : IMasterSession
 
             identity = identity with
             {
-                VendorName = ReadText(StandardIndex.VendorName),
-                VendorText = ReadText(StandardIndex.VendorText),
-                ProductName = ReadText(StandardIndex.ProductName),
-                ProductId = ReadText(StandardIndex.ProductId),
-                ProductText = ReadText(StandardIndex.ProductText),
-                SerialNumber = ReadText(StandardIndex.SerialNumber),
-                HardwareRevision = ReadText(StandardIndex.HardwareRevision),
-                FirmwareRevision = ReadText(StandardIndex.FirmwareRevision),
-                ApplicationSpecificTag = ReadText(StandardIndex.ApplicationSpecificTag)
+                VendorName = await ReadTextAsync(StandardIndex.VendorName, ct).ConfigureAwait(false),
+                VendorText = await ReadTextAsync(StandardIndex.VendorText, ct).ConfigureAwait(false),
+                ProductName = await ReadTextAsync(StandardIndex.ProductName, ct).ConfigureAwait(false),
+                ProductId = await ReadTextAsync(StandardIndex.ProductId, ct).ConfigureAwait(false),
+                ProductText = await ReadTextAsync(StandardIndex.ProductText, ct).ConfigureAwait(false),
+                SerialNumber = await ReadTextAsync(StandardIndex.SerialNumber, ct).ConfigureAwait(false),
+                HardwareRevision = await ReadTextAsync(StandardIndex.HardwareRevision, ct).ConfigureAwait(false),
+                FirmwareRevision = await ReadTextAsync(StandardIndex.FirmwareRevision, ct).ConfigureAwait(false),
+                ApplicationSpecificTag = await ReadTextAsync(StandardIndex.ApplicationSpecificTag, ct).ConfigureAwait(false)
             };
             _logger.LogInformation("Port {Port}: {Vendor} {Product} (vendor {VendorId}, device {DeviceId})",
                 port, identity.VendorName, identity.ProductName, identity.VendorId, identity.DeviceId);
             return new PortStatus(port, PortState.SensorFound, identity);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!IsCancellation(ex, ct))
         {
             _logger.LogWarning(ex, "Probing port {Port} failed", port);
             return new PortStatus(port, PortState.Error, Error: ex.Message);
@@ -489,14 +546,20 @@ public sealed class MasterSession : IMasterSession
     ///     Sets the selected port to its mode (<see cref="GetPortMode" />), with the master's Data Storage as configured
     ///     for the port.
     /// </summary>
-    private t_eInternal_Return_Codes ApplyPortMode(int port)
+    private async Task<t_eInternal_Return_Codes> ApplyPortModeAsync(int port, CancellationToken ct)
     {
         var mode = GetPortMode(port);
         var dataStorage = IsDataStorageEnabled(port);
-        if (mode == PortMode.Operate && dataStorage) return _hal.ConnectSensorWithMaster();
-        return _hal.SetMode(mode.ToTargetMode(), t_ePortModeDetails.SM_MODE_FREE_RUNNING,
-            dataStorage ? t_eDsConfigureCommands.DS_CFG_ENABLED : t_eDsConfigureCommands.DS_CFG_DISABLED,
-            t_eIoLinkVersion.VERSION_1_1);
+        if (mode == PortMode.Operate && dataStorage)
+            return _asyncHal != null
+                ? await _asyncHal.ConnectSensorWithMasterAsync(ct: ct).ConfigureAwait(false)
+                : _hal.ConnectSensorWithMaster();
+        var target = mode.ToTargetMode();
+        var ds = dataStorage ? t_eDsConfigureCommands.DS_CFG_ENABLED : t_eDsConfigureCommands.DS_CFG_DISABLED;
+        return _asyncHal != null
+            ? await _asyncHal.SetModeAsync(target, t_ePortModeDetails.SM_MODE_FREE_RUNNING, ds,
+                t_eIoLinkVersion.VERSION_1_1, ct).ConfigureAwait(false)
+            : _hal.SetMode(target, t_ePortModeDetails.SM_MODE_FREE_RUNNING, ds, t_eIoLinkVersion.VERSION_1_1);
     }
 
     /// <summary>
@@ -515,17 +578,25 @@ public sealed class MasterSession : IMasterSession
         _hal.StartProcessDataAnnouncer();
     }
 
-    private IsduResult Read(ushort index, byte subindex)
+    private async Task<IsduResult> ReadIsduAsync(ushort index, byte subindex, CancellationToken ct)
     {
-        var status = _hal.ReadRecord(index, subindex, out var data, out _, out var errorCode, out var additionalCode);
+        t_eInternal_Return_Codes status;
+        byte[]? data;
+        byte errorCode, additionalCode;
+        if (_asyncHal != null)
+        {
+            var r = await _asyncHal.ReadRecordAsync(index, subindex, ct).ConfigureAwait(false);
+            (status, data, errorCode, additionalCode) = (r.Status, r.Data, r.ErrorCode, r.AdditionalCode);
+        }
+        else status = _hal.ReadRecord(index, subindex, out data, out _, out errorCode, out additionalCode);
         data ??= [];
         var ok = status == t_eInternal_Return_Codes.RETURN_OK && errorCode == 0 && data.Length > 0;
         return new IsduResult(ok, ok ? data : [], errorCode, additionalCode, status.ToString());
     }
 
-    private string? ReadText(ushort index)
+    private async Task<string?> ReadTextAsync(ushort index, CancellationToken ct)
     {
-        var result = Read(index, 0);
+        var result = await ReadIsduAsync(index, 0, ct).ConfigureAwait(false);
         return result.Success ? Encoding.UTF8.GetString(result.Data).TrimEnd('\0', ' ') : null;
     }
 
@@ -638,14 +709,21 @@ public sealed class MasterSession : IMasterSession
     ///     0x00 disconnected) and port mode – reliable on the TMG USB V2, whose IOL_GetSensorStatus stays 0 until the
     ///     port is reconfigured. Falls back to the sensor status bits for HALs without GetMode.
     /// </summary>
-    private PortReading ReadPort(int port)
+    private async Task<PortReading> ReadPortAsync(int port, CancellationToken ct)
     {
         try
         {
             SelectPort(port);
             try
             {
-                var result = _hal.GetMode(out _, out _, out _, out _, out var mode, out var state, out _, out _);
+                t_eInternal_Return_Codes result;
+                byte mode, state;
+                if (_asyncHal != null)
+                {
+                    var r = await _asyncHal.GetModeAsync(ct).ConfigureAwait(false);
+                    (result, mode, state) = (r.Status, r.ActualMode, r.SensorState);
+                }
+                else result = _hal.GetMode(out _, out _, out _, out _, out mode, out state, out _, out _);
                 // RESULT_SERVICE_PENDING and port errors: the master answered, the state is not known right now
                 return result == t_eInternal_Return_Codes.RETURN_OK
                     ? new PortReading(true, state is 0xFF or 0x80, PortStatusInfoMapping.FromMode(mode, state), state)
@@ -653,14 +731,21 @@ public sealed class MasterSession : IMasterSession
             }
             catch (NotImplementedException)
             {
-                var result = _hal.GetSensorStatus(out var status);
+                t_eInternal_Return_Codes result;
+                uint status;
+                if (_asyncHal != null)
+                {
+                    var r = await _asyncHal.GetSensorStatusAsync(ct).ConfigureAwait(false);
+                    (result, status) = (r.Status, r.SensorStatus);
+                }
+                else result = _hal.GetSensorStatus(out status);
                 return result == t_eInternal_Return_Codes.RETURN_OK
                     ? new PortReading(true, SensorStatusBits.IsCommunicating(status),
                         PortStatusInfoMapping.FromSensorStatus(status), status)
                     : new PortReading(!IsMasterUnreachable(result), null, null, status);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!IsCancellation(ex, ct))
         {
             _logger.LogDebug(ex, "Reading the state of port {Port} failed", port);
             return new PortReading(false, null, null, 0);
@@ -682,7 +767,8 @@ public sealed class MasterSession : IMasterSession
             var answered = false;
             foreach (var port in ConfiguredPorts())
             {
-                var reading = ReadPort(port);
+                // Sync HAL: runs inline on the monitor's thread, as before. Async HAL: awaited, cancelled with the monitor.
+                var reading = await ReadPortAsync(port, ct).ConfigureAwait(false);
                 answered |= reading.Answered;
                 if (reading.Status is { } info)
                     lock (_stateLock)
