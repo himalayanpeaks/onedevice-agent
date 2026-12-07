@@ -60,6 +60,8 @@ builder.Services.AddSingleton(sp =>
         canScanner: sp.GetRequiredService<ICanAdapterScanner>());
 });
 builder.Services.AddHostedService<AgentHostedService>();
+// Local API (/api/local) for a Portal on this PC without the cloud; off unless Agent:LocalApi:Enabled.
+builder.Services.AddSingleton(sp => new OneDevice.Agent.Core.Local.LocalAgentApi(sp.GetRequiredService<AgentRuntime>()));
 
 var app = builder.Build();
 
@@ -69,6 +71,7 @@ app.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages:
 app.UseAntiforgery();
 
 app.MapStaticAssets();
+app.MapLocalApi();
 app.MapRazorComponents<App>().AddInteractiveServerRenderMode();
 
 Log.Information("OneDevice Agent {Version} – setup page {Url}", AgentRuntime.AgentVersion, url);

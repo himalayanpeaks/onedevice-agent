@@ -34,6 +34,14 @@ public sealed record ProcessDataMessage(
 
     public string MessageType => "processData";
     public int SchemaVersion => 1;
+
+    /// <summary>Message for a sample of <paramref name="session" />, with the identity of the sensor on its port.</summary>
+    public static ProcessDataMessage From(IMasterSession session, ProcessDataSample sample)
+    {
+        var sensor = session.Ports.FirstOrDefault(p => p.Port == sample.Port)?.Sensor;
+        return new ProcessDataMessage(session.Configuration.Id.ToString(), session.Configuration.Name, sample.Port,
+            sensor?.VendorId, sensor?.DeviceId, sample.Timestamp, sample.DataHex, sample.IsValid);
+    }
 }
 
 /// <summary>
