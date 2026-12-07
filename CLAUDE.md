@@ -6,12 +6,13 @@ The cloud contract, which the Portal relies on, is summarized in docs/API.md (RE
 
 ## Layout (OneDevice.Agent/OneDevice.Agent.slnx, net10.0-windows)
 - `OneDevice.Agent.Core`:
+  - `Local/`: `LocalAgentApi` (direct methods over HTTP on localhost for a Portal without the cloud), `LocalApiGuard`.
   - `Cloud/`: `CloudContracts` (all JSON messages, schemaVersion 1), `IotHubCloudConnector`, `MasterCommandHandler` (direct methods), `RegistrationClient` (claim flow with the Portal).
   - `Masters/`: `IMasterSession`, `MasterSession` (IO-Link), `CanOpenSession`, port modes/status/events, `MasterCatalog` (known masters, USB ids), `LatestValueThrottle`.
   - `Discovery/`: serial ports, network masters, Ixxat CAN adapters, master UIDs.
   - `Runtime/`: `AgentRuntime`, `MasterRuntime` (reconnect loop), `MasterRegistrar`, `TelemetryGate`.
   - `Configuration/`: `AgentConfiguration`, `ConfigurationStore` (`%ProgramData%\OneDevice\Agent\agent.json`, keys DPAPI-encrypted).
-- `OneDevice.Agent.Service`: ASP.NET host + Windows service, Blazor setup pages (`Components/Pages`).
+- `OneDevice.Agent.Service`: ASP.NET host + Windows service, Blazor setup pages (`Components/Pages`), `LocalApiEndpoints` (/api/local).
 - `OneDevice.Agent.Core.UnitTest`: xUnit.
 - `scripts/`: `Install-Agent.ps1` / `Uninstall-Agent.ps1` (shipped in the release zip).
 
@@ -31,4 +32,5 @@ The cloud contract, which the Portal relies on, is summarized in docs/API.md (RE
 
 ## Current status
 - IO-Link (TMG USB, Comtrol, Lift Ethernet) and CANopen (Ixxat) masters; registration via the Portal claim flow + DPS.
+- Local API /api/local (released in 0.12.0, Dec 2026): direct methods + SSE stream on localhost, off by default (Agent:LocalApi:Enabled). Tested 2026-12-07 with a TMG USB master + UB6000 sensor through the Portal's local mode (masters, parameters, process data). Not yet tested with a key set. The local stream has no keep-alive yet (docs/API.md "Open issues").
 - Uses OneDevice.Master 3.4.1. Known gaps: see "Open issues" in docs/API.md.

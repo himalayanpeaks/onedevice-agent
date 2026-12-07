@@ -32,6 +32,15 @@ For the Portal (website) and anything else that talks to the agent. Source of tr
 | `stopProcessData` | none | same as above |
 IO-Link errors: `isduError` (e.g. 0x8030). CANopen errors: `isduError` 0 and SDO `abortCode`.
 
+## Local API (HTTP on the agent's localhost address, no cloud)
+Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, every request needs the header `X-OneDevice-Key`. POST bodies must be `application/json` (blocks cross-site requests from browsers). Master id = the agent's master GUID (`masterId`).
+| Endpoint | Answer |
+|---|---|
+| `GET /api/local/masters` | array of reports (same JSON as the twin's `oneDevice` property) |
+| `GET /api/local/masters/{id}` | one report, 404 when unknown |
+| `POST /api/local/masters/{id}/methods/{method}` | any direct method above, same request and response; `startProcessData`/`stopProcessData` only answer `streaming: true` |
+| `GET /api/local/masters/{id}/stream` | server-sent events: `data: {processData or portEvent message}`, always on; ends when the master restarts (reconnect) |
+
 ## Registration with the Portal (HTTP, `Cloud:PortalUrl`, https only except localhost)
 - `POST /api/claims` → claim ticket `{ claimId, code, claimUrl, expiresAt, pollIntervalSeconds }`; the user confirms on the website.
 - `GET /api/claims/{id}` (polled) → pending, expired/unknown, or DPS credentials `{ globalEndpoint, idScope, registrationId, symmetricKey }`.
@@ -41,4 +50,6 @@ IO-Link errors: `isduError` (e.g. 0x8030). CANopen errors: `isduError` 0 and SDO
 - NuGet: OneDevice.Master.IoLink 3.4.1, OneDevice.Master.CanOpen 3.4.1 (bring Module, Framework, DeviceDescriptor transitively).
 
 ## Open issues
+- The local API has no user accounts: anyone on the PC who knows the key can read and write sensors.
+- The local `/stream` sends process data only on change, never a `keepAlive` repeat (only the cloud path has one), although local `startProcessData` answers `keepAliveSeconds`.
 - README "Cloud contract" table does not mention `startProcessData` / `stopProcessData`, the lease, or `keepAlive`.

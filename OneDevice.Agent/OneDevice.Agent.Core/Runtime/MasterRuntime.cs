@@ -491,12 +491,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         });
     }
 
-    private ProcessDataMessage ToMessage(ProcessDataSample sample)
-    {
-        var sensor = Session.Ports.FirstOrDefault(p => p.Port == sample.Port)?.Sensor;
-        return new ProcessDataMessage(Session.Configuration.Id.ToString(), Session.Configuration.Name,
-            sample.Port, sensor?.VendorId, sensor?.DeviceId, sample.Timestamp, sample.DataHex, sample.IsValid);
-    }
+    private ProcessDataMessage ToMessage(ProcessDataSample sample) => ProcessDataMessage.From(Session, sample);
 
     private async Task SendAsync(ProcessDataMessage message)
     {
