@@ -2,6 +2,7 @@
 using OneDevice.Master.CanOpen.Products;
 using OneDevice.Master.IoLink.Products;
 using OneDevice.Master.IoLink.Products.Comtrol;
+using OneDevice.Master.IoLink.Products.JsonIntegration;
 using OneDevice.Master.IoLink.Products.LiftEthernet;
 
 namespace OneDevice.Agent.Core.Masters;
@@ -95,6 +96,15 @@ public static class MasterCatalog
     public const string LiftVendorName = "Lift";
 
     /// <summary>
+    ///     Any Ethernet IO-Link master that implements the IO-Link JSON Integration REST API (<c>/iolink/v2</c>, plain
+    ///     spec, no authentication). Up to 8 ports; the master reports its real port count. Connection = "ip" or
+    ///     "ip:httpPort".
+    /// </summary>
+    public static readonly MasterTypeInfo JsonIntegration =
+        new("JsonIntegration", "IO-Link Master (JSON Integration REST API)", 8, null, null,
+            MasterConnectionKind.Ethernet);
+
+    /// <summary>
     ///     CANopen devices on an Ixxat CAN adapter (USB-to-CAN, USB-to-CAN FD). One "port" per CANopen node-ID
     ///     (1..127); the adapter is found by the Ixxat VCI driver, not as a COM port.
     /// </summary>
@@ -105,7 +115,7 @@ public static class MasterCatalog
     /// <summary>USB vendor id of Ixxat / HMS adapters (hex, upper case).</summary>
     public const string IxxatUsbVendorId = "08D8";
 
-    public static IReadOnlyList<MasterTypeInfo> All { get; } = [TmgUsbV2, ComtrolEthernet, LiftEthernet, IxxatCanOpen];
+    public static IReadOnlyList<MasterTypeInfo> All { get; } = [TmgUsbV2, ComtrolEthernet, LiftEthernet, JsonIntegration, IxxatCanOpen];
 
     public static MasterTypeInfo? Find(string? key) =>
         All.FirstOrDefault(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase));
@@ -130,6 +140,7 @@ public static class MasterCatalog
         "TmgUsbV2" => new TmgMaster2 { ProcessDataReadDelayMs = 50 },
         "ComtrolEthernet" => new ComtrolMaster(type.PortCount) { ProcessDataReadDelayMs = 50 },
         "LiftEthernet" => new LiftEthernetMaster(null, type.PortCount) { ProcessDataReadDelayMs = 50 },
+        "JsonIntegration" => new JsonIntegrationMaster(JsonIntegrationProfile.Default) { ProcessDataReadDelayMs = 50 },
         _ => throw new NotSupportedException($"Master type '{type.Key}' is not supported.")
     };
 }

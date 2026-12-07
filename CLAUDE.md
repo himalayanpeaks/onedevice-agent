@@ -31,6 +31,6 @@ The cloud contract, which the Portal relies on, is summarized in docs/API.md (RE
 - Before finishing a task, update "Current status" below.
 
 ## Current status
-- IO-Link (TMG USB, Comtrol, Lift Ethernet) and CANopen (Ixxat) masters; registration via the Portal claim flow + DPS.
+- IO-Link (TMG USB, Comtrol, Lift Ethernet, generic JSON Integration REST via the default profile) and CANopen (Ixxat) masters; registration via the Portal claim flow + DPS.
 - Local API /api/local (released in 0.12.0, Dec 2026): direct methods + SSE stream on localhost, off by default (Agent:LocalApi:Enabled). Tested 2026-12-07 with a TMG USB master + UB6000 sensor through the Portal's local mode (masters, parameters, process data). Not yet tested with a key set. The local stream has no keep-alive yet (docs/API.md "Open issues").
-- Uses OneDevice.Master 3.4.1. Known gaps: see "Open issues" in docs/API.md.
+- Uses OneDevice.Master 3.6.0. Known gaps: see "Open issues" in docs/API.md.

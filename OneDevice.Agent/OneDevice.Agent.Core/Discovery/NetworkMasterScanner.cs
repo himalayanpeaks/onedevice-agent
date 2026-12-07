@@ -63,7 +63,7 @@ public interface INetworkMasterScanner
 ///         <item>Every neighbour with a Comtrol MAC address.</item>
 ///     </list>
 ///     Each candidate is identified over OPC UA (Comtrol model: serial number, model, manufacturer) or the IO-Link JSON
-///     REST API (<c>/iolink/v1/masters/1/identification</c>).
+///     REST API (<c>/iolink/v2</c>, then <c>/iolink/v1/masters/1/identification</c>).
 /// </summary>
 /// <remarks>
 ///     A master in a different subnet than every PC adapter cannot be reached (only, with luck, seen by its
@@ -77,6 +77,11 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
     internal const int EtherNetIpPort = 44818;
     private const int OpcUaPort = 4840;
     private const int RestPort = 80;
+
+    /// <summary>Base path of the JSON Integration default profile (the spec's default).</summary>
+    internal const string JsonIntegrationBasePath = "/iolink/v2";
+
+    private static readonly string[] RestBasePaths = [JsonIntegrationBasePath, "/iolink/v1"];
     private const int MaxParallelProbes = 64;
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan IdentifyConnectTimeout = TimeSpan.FromSeconds(5);
@@ -214,14 +219,16 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
                 _logger.LogInformation("{Address} did not answer over OPC UA, asking again", opcUaAddress);
         }
 
-        var identification = await GetJsonAsync($"http://{host}:{RestPort}/iolink/v1/masters/1/identification", ct)
-            .ConfigureAwait(false);
-        if (identification is JsonObject)
+        // IO-Link JSON Integration REST API: the spec's base path v2 first, then v1 (older firmware).
+        foreach (var basePath in RestBasePaths)
         {
-            var capabilities = await GetJsonAsync($"http://{host}:{RestPort}/iolink/v1/masters/1/capabilities", ct)
+            var identification = await GetJsonAsync($"http://{host}:{RestPort}{basePath}/masters/1/identification", ct)
+                .ConfigureAwait(false);
+            if (identification is not JsonObject) continue;
+            var capabilities = await GetJsonAsync($"http://{host}:{RestPort}{basePath}/masters/1/capabilities", ct)
                 .ConfigureAwait(false);
             // EtherNet/IP ids when the master announced itself, otherwise the ids of its REST identification (Lift).
-            var parsed = Parse(host, identification, capabilities, mac);
+            var parsed = Parse(host, identification, capabilities, mac, basePath);
             return parsed with
             {
                 VendorId = eip?.VendorIdHex ?? parsed.VendorId, ProductId = eip?.ProductCodeHex ?? parsed.ProductId
@@ -249,7 +256,13 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
     }
 
     /// <summary>Builds the master info from the REST identification (and capabilities) answer.</summary>
-    internal static NetworkMasterInfo Parse(string address, JsonNode identification, JsonNode? capabilities, string? mac)
+    /// <param name="basePath">
+    ///     Base path that answered. A master that is neither Comtrol nor Lift and answers on
+    ///     <see cref="JsonIntegrationBasePath" /> is driven as <see cref="MasterCatalog.JsonIntegration" />; on another path
+    ///     it stays unsupported (the JSON Integration master's default profile uses <c>/iolink/v2</c>).
+    /// </param>
+    internal static NetworkMasterInfo Parse(string address, JsonNode identification, JsonNode? capabilities, string? mac,
+        string basePath = "/iolink/v1")
     {
         var vendor = Text(identification["vendorName"]);
         var product = Text(identification["productName"]) ?? Text(identification["masterType"]);
@@ -262,16 +275,24 @@ public sealed class NetworkMasterScanner : INetworkMasterScanner, IDisposable
         var isComtrol = vendor?.Contains("comtrol", StringComparison.OrdinalIgnoreCase) == true || IsComtrolMac(mac);
         var isLift = string.Equals(vendorId, MasterCatalog.LiftVendorId, StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(vendor, MasterCatalog.LiftVendorName, StringComparison.OrdinalIgnoreCase);
-        var type = isComtrol ? MasterCatalog.ComtrolEthernet : isLift ? MasterCatalog.LiftEthernet : null;
+        var type = isComtrol ? MasterCatalog.ComtrolEthernet
+            : isLift ? MasterCatalog.LiftEthernet
+            : basePath == JsonIntegrationBasePath ? MasterCatalog.JsonIntegration
+            : null;
         return new NetworkMasterInfo(address, mac, vendor, product, serial, firmware, ports, type, vendorId, productId);
     }
 
     private static int? PortCountOf(JsonNode? node) =>
         int.TryParse(node?["numberOfPorts"]?.ToString(), out var n) && n > 0 ? n : null;
 
-    /// <summary>A 4-digit hex id in upper case ("4C46"), null when missing or not 4 hex digits.</summary>
+    /// <summary>
+    ///     A 4-digit hex id in upper case ("4C46"): a string of 4 hex digits (Lift) or a number 0..65535 (the spec's
+    ///     integer vendorId); null otherwise.
+    /// </summary>
     private static string? HexId(JsonNode? node) =>
-        Text(node) is { Length: 4 } s && s.All(Uri.IsHexDigit) ? s.ToUpperInvariant() : null;
+        node is JsonValue value && value.GetValueKind() == System.Text.Json.JsonValueKind.Number
+            ? value.TryGetValue(out int n) && n is >= 0 and <= 0xFFFF ? n.ToString("X4") : null
+            : Text(node) is { Length: 4 } s && s.All(Uri.IsHexDigit) ? s.ToUpperInvariant() : null;
 
     // ---------------------------------------------------------------- EtherNet/IP ListIdentity
 

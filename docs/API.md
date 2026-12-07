@@ -47,9 +47,11 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 - Alternative: paste an IoT Hub device connection string on the setup page.
 
 ## Dependencies
-- NuGet: OneDevice.Master.IoLink 3.4.1, OneDevice.Master.CanOpen 3.4.1 (bring Module, Framework, DeviceDescriptor transitively).
+- NuGet: OneDevice.Master.IoLink 3.6.0, OneDevice.Master.CanOpen 3.6.0 (bring Module, Framework, DeviceDescriptor transitively).
 
 ## Open issues
+- Master type `JsonIntegration` (any IO-Link JSON Integration REST master) always uses the default profile (`/iolink/v2`, no authentication); there is no profile choice yet, so masters that serve only `/iolink/v1` or need authentication are found but not supported.
+- A `JsonIntegration` master gets a UID (and can be registered through the Portal) only when it answers EtherNet/IP ListIdentity or reports a 4-digit hex `productId`; the spec's `productId` is free text, so many masters need a connection string instead.
 - The local API has no user accounts: anyone on the PC who knows the key can read and write sensors.
 - The local `/stream` sends process data only on change, never a `keepAlive` repeat (only the cloud path has one), although local `startProcessData` answers `keepAliveSeconds`.
 - README "Cloud contract" table does not mention `startProcessData` / `stopProcessData`, the lease, or `keepAlive`.

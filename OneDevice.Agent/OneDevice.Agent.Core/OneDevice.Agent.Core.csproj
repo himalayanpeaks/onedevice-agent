@@ -16,8 +16,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="OneDevice.Master.IoLink" Version="3.4.1" />
-    <PackageReference Include="OneDevice.Master.CanOpen" Version="3.4.1" />
+    <PackageReference Include="OneDevice.Master.IoLink" Version="3.6.0" />
+    <PackageReference Include="OneDevice.Master.CanOpen" Version="3.6.0" />
     <!-- Direct reference: copies the Ixxat VCI native helpers (vcinetd) next to the agent. -->
     <PackageReference Include="Ixxat.Vci4" Version="4.1.13" />
     <PackageReference Include="Microsoft.Azure.Devices.Client" Version="1.42.4" />

@@ -23,7 +23,8 @@ IO-Link sensor ─ IO-Link master ─USB─ OneDevice Agent ─MQTT/TLS─▶ Az
 5. Reconnects automatically after the master is unplugged or the network is down.
 
 Each master is one IoT Hub device. Supported masters: TMG IO-Link USB Master V2, Comtrol IO-Link Master
-(Ethernet), and CANopen devices on an Ixxat USB-to-CAN adapter (one master per adapter; its "ports" are the
+(Ethernet), Lift Ethernet IO-Link Master, any Ethernet master with the IO-Link JSON Integration REST API
+(`/iolink/v2`, found by the network scan), and CANopen devices on an Ixxat USB-to-CAN adapter (one master per adapter; its "ports" are the
 CANopen node-IDs, cloud id `can-<usb vid>-<usb pid>-<adapter serial>`).
 
 ## Cloud contract (Azure IoT Hub)
