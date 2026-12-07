@@ -18,6 +18,9 @@
   <ItemGroup>
     <PackageReference Include="OneDevice.Master.IoLink" Version="3.4.1" />
     <PackageReference Include="OneDevice.Master.CanOpen" Version="3.4.1" />
+    <!-- Device test cases (IO-Link Test Specification, CiA 301); prerelease from the local feed until onedevice-master is tagged. -->
+    <PackageReference Include="OneDevice.Master.IoLink.Testing" Version="3.5.0-testing.1" />
+    <PackageReference Include="OneDevice.Master.CanOpen.Testing" Version="3.5.0-testing.1" />
     <!-- Direct reference: copies the Ixxat VCI native helpers (vcinetd) next to the agent. -->
     <PackageReference Include="Ixxat.Vci4" Version="4.1.13" />
     <PackageReference Include="Microsoft.Azure.Devices.Client" Version="1.42.4" />
