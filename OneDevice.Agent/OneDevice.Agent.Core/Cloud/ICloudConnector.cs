@@ -35,6 +35,9 @@ public interface ICloudConnector : IAsyncDisposable
     /// <summary>Sends an IO-Link Event / communication change (device-to-cloud message "portEvent").</summary>
     Task SendPortEventAsync(PortEventMessage message, CancellationToken ct);
 
+    /// <summary>Sends how a test run is going (device-to-cloud message "testProgress").</summary>
+    Task SendTestProgressAsync(TestProgressMessage message, CancellationToken ct);
+
     Task ReportStateAsync(MasterReport report, CancellationToken ct);
 }
 
@@ -54,6 +57,7 @@ public sealed class OfflineCloudConnector : ICloudConnector
     public Task ConnectAsync(ICloudCommandHandler commands, CancellationToken ct) => Task.CompletedTask;
     public Task SendProcessDataAsync(ProcessDataMessage message, CancellationToken ct) => Task.CompletedTask;
     public Task SendPortEventAsync(PortEventMessage message, CancellationToken ct) => Task.CompletedTask;
+    public Task SendTestProgressAsync(TestProgressMessage message, CancellationToken ct) => Task.CompletedTask;
     public Task ReportStateAsync(MasterReport report, CancellationToken ct) => Task.CompletedTask;
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

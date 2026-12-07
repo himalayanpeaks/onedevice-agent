@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Discovery;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Agent.Core.Testing;
 
 namespace OneDevice.Agent.Core.Runtime;
 
@@ -42,9 +43,13 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
     ///     when it moved to another address. Without one the configured address is used as is.
     /// </param>
     /// <param name="canScanner">Finds the CAN adapter of a CANopen master (presence, hardware ID).</param>
+    /// <param name="tests">
+    ///     The agent's test runs. The runtime forwards the progress of this master's runs to the cloud; without one the
+    ///     direct methods listTests / runTest answer 501.
+    /// </param>
     public MasterRuntime(IMasterSession session, ICloudConnector cloud, string agentVersion, ILogger logger,
         TimeProvider? time = null, ISerialPortScanner? scanner = null, INetworkMasterScanner? networkScanner = null,
-        ICanAdapterScanner? canScanner = null)
+        ICanAdapterScanner? canScanner = null, TestRunRegistry? tests = null)
     {
         _scanner = scanner;
         _canScanner = canScanner;
@@ -60,6 +65,8 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         Session.Events.Added += OnPortEvent;
         Session.StateChanged += OnSessionStateChanged;
         Cloud.StateChanged += OnCloudStateChanged;
+        Tests = tests;
+        if (Tests != null) Tests.Progress += OnTestProgress;
     }
 
     private CloudConnectionState _lastCloudState = CloudConnectionState.Disconnected;
@@ -96,6 +103,9 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
 
     /// <summary>Whether process data is streamed to the cloud right now (started and renewed by the website).</summary>
     public TelemetryGate Telemetry { get; }
+
+    /// <summary>The agent's test runs, or null when device testing is not available.</summary>
+    public TestRunRegistry? Tests { get; }
 
     private readonly TimeProvider _time;
     private bool _wasStreaming;
@@ -171,6 +181,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         Session.ProcessDataChanged -= OnProcessData;
         Session.Events.Added -= OnPortEvent;
         Session.StateChanged -= OnSessionStateChanged;
+        if (Tests != null) Tests.Progress -= OnTestProgress;
         Telemetry.Dispose();
         await Session.DisposeAsync().ConfigureAwait(false);
         await Cloud.DisposeAsync().ConfigureAwait(false);
@@ -180,7 +191,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
 
     private async Task RunAsync(CancellationToken ct)
     {
-        var commands = new MasterCommandHandler(Session, _agentVersion, () => ReportAsync(ct), this);
+        var commands = new MasterCommandHandler(Session, _agentVersion, () => ReportAsync(ct), this, Tests);
         var cloudConnected = false;
         while (!ct.IsCancellationRequested)
         {
@@ -487,6 +498,23 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogWarning(ex, "Sending port event #{Sequence} of {Name} failed", e.Sequence, Session.Configuration.Name);
+            }
+        });
+    }
+
+    // Test progress is sent whatever the process-data lease says: the website is waiting for it, and a run is short.
+    private void OnTestProgress(object? sender, TestProgressMessage message)
+    {
+        if (message.MasterId != Session.Configuration.Id.ToString() || _stop.IsCancellationRequested) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Cloud.SendTestProgressAsync(message, _stop.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Sending test progress of run {RunId} failed", message.RunId);
             }
         });
     }

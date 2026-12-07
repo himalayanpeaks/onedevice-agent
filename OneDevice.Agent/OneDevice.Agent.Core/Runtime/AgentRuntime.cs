@@ -6,6 +6,7 @@ using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Configuration;
 using OneDevice.Agent.Core.Discovery;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Agent.Core.Testing;
 
 namespace OneDevice.Agent.Core.Runtime;
 
@@ -43,6 +44,9 @@ public sealed class AgentRuntime(
 
     /// <summary>Copy of the current configuration (secrets included: only for the local page).</summary>
     public AgentConfiguration Configuration => _config;
+
+    /// <summary>The device test runs of all masters (direct methods listTests, runTest, getTestRun, cancelTest).</summary>
+    public TestRunRegistry Tests { get; } = new(logger: loggerFactory.CreateLogger<TestRunRegistry>());
 
     public IReadOnlyList<MasterRuntime> Masters
     {
@@ -232,7 +236,7 @@ public sealed class AgentRuntime(
 
         var runtime = new MasterRuntime(session, _cloudFactory(master.Cloud), AgentVersion,
             loggerFactory.CreateLogger<MasterRuntime>(), scanner: scanner, networkScanner: networkScanner,
-            canScanner: canScanner);
+            canScanner: canScanner, tests: Tests);
         runtime.Changed += (_, _) => RaiseChanged();
         lock (_runtimes) _runtimes[master.Id] = runtime;
         runtime.Start();

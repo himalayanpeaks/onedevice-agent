@@ -23,6 +23,7 @@ public class MasterRuntimeTests
         public readonly List<ProcessDataMessage> Messages = [];
         public readonly List<MasterReport> Reports = [];
         public readonly List<PortEventMessage> Events = [];
+        public readonly List<TestProgressMessage> TestProgress = [];
 
         public CloudConnectionState State { get; private set; } = CloudConnectionState.Disconnected;
         public string? LastError => null;
@@ -47,6 +48,13 @@ public class MasterRuntimeTests
         {
             if (State == CloudConnectionState.Connected)
                 lock (Events) Events.Add(message);
+            return Task.CompletedTask;
+        }
+
+        public Task SendTestProgressAsync(TestProgressMessage message, CancellationToken ct)
+        {
+            if (State == CloudConnectionState.Connected)
+                lock (TestProgress) TestProgress.Add(message);
             return Task.CompletedTask;
         }
 
