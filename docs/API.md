@@ -69,7 +69,7 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 
 ## Dependencies
 - NuGet: OneDevice.Master.IoLink 3.4.1, OneDevice.Master.CanOpen 3.4.1 (bring Module, Framework, DeviceDescriptor transitively).
-- NuGet: OneDevice.Master.IoLink.Testing 3.5.0-testing.1, OneDevice.Master.CanOpen.Testing 3.5.0-testing.1 (the device test cases). Prerelease from the local feed (`%USERPROFILE%\.nuget\local-feed`) until onedevice-master is tagged: CI cannot restore them yet.
+- NuGet: OneDevice.Master.IoLink.Testing 3.5.0, OneDevice.Master.CanOpen.Testing 3.5.0 (the device test cases).
 
 ## Open issues
 - The local API has no user accounts: anyone on the PC who knows the key can read and write sensors.
