@@ -102,6 +102,16 @@ resumed. The Portal (local mode) picks up every finished run, also runs that fin
 its database and then marks it uploaded (`...\uploads\<run id>.json`; the run's own files stay unchanged). Details:
 [docs/API.md](docs/API.md).
 
+### Alarms (Monitor)
+
+The agent watches its masters and sensors all the time, also with the Portal closed, and raises an alarm when a rule
+fires: a sensor or master is offline, a measured value is above or below a limit for a while (with a clear value as
+hysteresis), the sensor reports an error or warning event, or the port has a problem (short circuit, wrong sensor).
+A default rule watches every sensor for offline and device errors; it can be switched off. Rules are made in the
+Portal (Alarm rules page, or by asking Ondi) and kept in `%ProgramData%\OneDevice\Agent\alarms\`, with the alarm log.
+One problem is one alarm, however often it repeats; it ends by itself when the problem is gone. The Portal shows the
+alarms, sends the e-mails and lets people acknowledge them. Details: [docs/API.md](docs/API.md), "Alarms".
+
 ## Cloud authentication
 
 * **Device connection string** (Phase 1): register the master as a device in IoT Hub and paste its connection string.

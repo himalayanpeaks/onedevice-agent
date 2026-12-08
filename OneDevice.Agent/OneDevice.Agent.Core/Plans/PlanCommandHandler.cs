@@ -1,4 +1,5 @@
 using System.Text.Json;
+using OneDevice.Agent.Core.Alarms;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Masters;
 using OneDevice.Master.Testing;
@@ -91,13 +92,19 @@ public sealed class PlanCommandHandler(PlanStore plans, RunQueue runs, PlanSched
     /// <summary>Starts scheduled plans; null when this handler has none (tests).</summary>
     public PlanScheduler? Scheduler => scheduler;
 
-    public static bool Handles(string method) => Methods.Contains(method.ToLowerInvariant());
+    /// <summary>The alarm methods (saveAlarmRule … getAlarm), answered through the same agent-level path; null without alarms.</summary>
+    public AlarmCommandHandler? Alarms { get; init; }
+
+    public static bool Handles(string method) =>
+        Methods.Contains(method.ToLowerInvariant()) || AlarmCommandHandler.Handles(method);
 
     public Task<CommandResponse> HandleAsync(string method, string payloadJson, CancellationToken ct) =>
         Task.FromResult(Handle(method, payloadJson));
 
     private CommandResponse Handle(string method, string payloadJson)
     {
+        if (AlarmCommandHandler.Handles(method))
+            return Alarms?.Handle(method, payloadJson) ?? CommandResponse.Error(501, "Alarms are not available");
         switch (method.ToLowerInvariant())
         {
             case "saveplan":
