@@ -111,6 +111,110 @@ public class TestRunTests
         Assert.Equal(CanOpenErrors.ReadOnly, result.ProtocolCode);
     }
 
+    [Fact]
+    public async Task The_target_gives_the_events_of_its_port_only()
+    {
+        var session = Session();
+        var log = new PortEventLog();
+        session.SetupGet(s => s.Events).Returns(log);
+        var now = DateTimeOffset.UtcNow;
+        var first = log.Add(0, now, PortEventKind.Event, 0xFF91, 1, 1);
+        log.Add(1, now, PortEventKind.CommunicationLost);
+        log.Add(0, now, PortEventKind.CommunicationLost);
+        log.Add(0, now, PortEventKind.CommunicationStarted, localGenerated: true);
+        var target = new SessionTestTarget(session.Object, 0);
+
+        var all = await target.EventsAfterAsync(0);
+        var later = await target.EventsAfterAsync(first.Sequence);
+        var cursor = await target.EventsAfterAsync(long.MaxValue);
+
+        Assert.True(all.Success);
+        Assert.Equal(log.LastSequence, all.LastSequence);
+        Assert.Equal([DeviceEventKind.Event, DeviceEventKind.CommunicationLost, DeviceEventKind.CommunicationStarted],
+            all.Events.Select(e => e.Kind));
+        Assert.Equal(DeviceEvent.DsUploadRequest, all.Events[0].Code);
+        Assert.Equal(DeviceEvent.ModeSingleShot, all.Events[0].Mode);
+        Assert.True(all.Events[2].LocalGenerated);
+        Assert.Equal(2, later.Events.Count);
+        Assert.Empty(cursor.Events);
+        Assert.Equal(log.LastSequence, cursor.LastSequence);
+    }
+
+    [Fact]
+    public async Task The_target_switches_the_masters_data_storage_of_its_port()
+    {
+        var session = Session();
+        session.Setup(s => s.IsDataStorageEnabled(2)).Returns(true);
+        session.Setup(s => s.SetDataStorageAsync(2, false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new IsduResult(true, [], 0, 0, "OK"));
+        session.Setup(s => s.SetDataStorageAsync(2, true, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new IsduResult(false, [], 0, 0, "not supported"));
+        var target = new SessionTestTarget(session.Object, 2);
+
+        Assert.True(await target.IsDataStorageEnabledAsync());
+        Assert.True((await target.SetDataStorageAsync(false)).Success);
+        var failed = await target.SetDataStorageAsync(true);
+        Assert.False(failed.Success);
+        Assert.Equal("not supported", failed.Error);
+    }
+
+    [Fact]
+    public async Task The_target_reports_the_canopen_node_state_and_mapping()
+    {
+        var session = Session(MasterCatalog.IxxatCanOpen);
+        session.Setup(s => s.GetCanOpenInfo(5)).Returns(new CanOpenNodeInfo("operational", 0x1AB, 0x10203, null, null,
+            null, [new Masters.TpdoObject(1, 0x6010, 0, 16, 0)], 1000));
+        var target = new SessionTestTarget(session.Object, 5);
+
+        var state = await target.GetNodeStateAsync();
+        var none = await new SessionTestTarget(session.Object, 6).GetNodeStateAsync();
+
+        Assert.NotNull(state);
+        Assert.Equal("operational", state.NmtState);
+        Assert.Equal(1000, state.HeartbeatTimeMs);
+        Assert.Equal(new Master.Testing.TpdoObject(1, 0x6010, 0, 16, 0), Assert.Single(state.TpdoMapping));
+        Assert.Null(none);
+    }
+
+    [Fact]
+    public async Task The_target_gives_recent_process_data_of_its_node_only()
+    {
+        var session = Session(MasterCatalog.IxxatCanOpen);
+        session.SetupGet(s => s.LatestProcessData)
+            .Returns(new ProcessDataSample(5, [0xFE, 0xFF, 0x03], null, DateTimeOffset.UtcNow));
+
+        var mine = await new SessionTestTarget(session.Object, 5).WaitForProcessDataAsync(TimeSpan.FromSeconds(5));
+        var other = await new SessionTestTarget(session.Object, 6).WaitForProcessDataAsync(TimeSpan.FromMilliseconds(250));
+
+        Assert.Equal([0xFE, 0xFF, 0x03], mine.Data);
+        Assert.Null(other.Data);
+        Assert.Null(other.Error);
+    }
+
+    [Fact]
+    public async Task RunTest_runs_back_to_box_only_when_asked_for_by_id()
+    {
+        var tests = Registry();
+        var payload = JsonSerializer.Serialize(new RunTestRequest(0, ["SDCI_TC_0318"], Ub6000()), CloudJson.Options);
+
+        var response = await Api(Session(), tests).InvokeAsync(MasterId.ToString(), "runTest", payload, default);
+
+        Assert.Equal(200, response.Status);
+        var started = JsonSerializer.Deserialize<RunTestResponse>(response.Json, CloudJson.Options)!;
+        Assert.Equal(["SDCI_TC_0318"], started.TestIds);
+        // the snapshot lists no SystemCommands, so the case is not applicable and sends nothing
+        var run = await FinishedAsync(tests, started.RunId);
+        Assert.Equal(TestVerdict.Skipped, Assert.Single(run.Result.Tests).Verdict);
+    }
+
+    [Fact]
+    public void Every_case_of_the_master_packages_is_offered()
+    {
+        Assert.Equal(12, TestRunRegistry.Catalog(MasterProtocol.IoLink).Count);
+        Assert.Equal(10, TestRunRegistry.Catalog(MasterProtocol.CanOpen).Count);
+        Assert.Equal("SDCI_TC_0318", Assert.Single(TestRunRegistry.Catalog(MasterProtocol.IoLink), t => t.UserAction != null).Id);
+    }
+
     // ---- the registry ----
 
     [Fact]
@@ -277,7 +381,9 @@ public class TestRunTests
         var response = await Api(Session(), tests).InvokeAsync(MasterId.ToString(), "runTest", payload, default);
 
         var started = JsonSerializer.Deserialize<RunTestResponse>(response.Json, CloudJson.Options)!;
-        Assert.Equal(["SDCI_TC_0149", "SDCI_TC_0152"], started.TestIds); // no testIds: every case that fits
+        // no testIds: every case that fits and runs unattended (not back-to-box, which needs a power cycle)
+        Assert.Equal(IoLinkTests.All().Where(t => t.UserAction == null).Select(t => t.Id), started.TestIds);
+        Assert.DoesNotContain("SDCI_TC_0318", started.TestIds);
         var run = await FinishedAsync(tests, started.RunId);
         var identification = run.Result.Tests.Single(t => t.Id == "SDCI_TC_0149");
         Assert.Equal(TestVerdict.Failed, identification.Verdict); // the sensor is not the one in the description

@@ -41,11 +41,19 @@ IO-Link errors: `isduError` (e.g. 0x8030). CANopen errors: `isduError` 0 and SDO
 The test cases of the IO-Link Test Specification 10.032 V1.1.4 and of CiA 301, run by the agent on the PC the master is
 plugged into. The implementation is the shared `OneDevice.Master.*.Testing` packages, so the Portal, the agent and a CI
 runner all run the same cases.
-- `device` of `runTest` is the **device snapshot**: `{ protocol, vendorId, deviceId, identity, parameters, source }`,
-  as `OneDevice.Master.Testing.DeviceModel` defines it (the caller builds it from the IODD or EDS it already has, so
+- `device` of `runTest` is the **device snapshot**: `{ protocol, vendorId, deviceId, identity, parameters, source,
+  communication?, features?, systemCommands? }`, as `OneDevice.Master.Testing.DeviceModel` defines it (the last three,
+  and the per-parameter `arrayCount`, `encoding`, `excludedFromDataStorage`, `dynamic`, `pdoMappable`, since 0.14.0 /
+  Master 3.7.0; without them the cases that need them are skipped) (the caller builds it from the IODD or EDS it already has, so
   the agent needs no IODD file and no IODD-Finder key). `protocol` must match the master's.
-- `testIds` empty or missing runs every case that fits the device. An unknown id is a 400, a second run on the same
-  port a 409.
+- `testIds` empty or missing runs every case that fits the device and runs unattended: a case with a `userAction`
+  (`SDCI_TC_0318` back-to-box, which needs a power cycle) runs only when asked for by id, after the caller has
+  confirmed the action with the user. An unknown id is a 400, a second run on the same port a 409.
+- Cases (0.14.0, all moved from the Portal): IO-Link `SDCI_TC_0149`, `0152`, `0123`, `0150`, `0151`, `0155`, `0156`,
+  `0157`, `0316`, `0317`, `0318`, `OD_TC_NEG_LIMITS`; CANopen `CANOPEN_TC_IDENT`, `_MANDATORY`, `_EDS_READ`,
+  `_DEFAULTS`, `_RO`, `_WRITEONLY`, `_UNKNOWN`, `_RANGE`, `_LENGTH`, `_PDO`. The target gives the cases the port's
+  events and the master's Data Storage (SystemCommand cases) and a CANopen node's NMT state, TPDO mapping and process
+  data (`CANOPEN_TC_PDO`; data from the streaming node, recent within the wait of 15 s).
 - `status`: `running`, `finished` or `cancelled`. `result` is a `TestRunResult`: `{ startedAt, finishedAt, protocol,
   port, vendorId, deviceId, tests: [{ id, name, startedAt, finishedAt, checks: [{ check, sentToSensor,
   receivedFromSensor, expected, verdict, detail? }], error?, verdict }], cancelled }`. `verdict` is `passed`,
@@ -68,8 +76,8 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 - Alternative: paste an IoT Hub device connection string on the setup page.
 
 ## Dependencies
-- NuGet: OneDevice.Master.IoLink 3.6.0, OneDevice.Master.CanOpen 3.6.0 (bring Module, Framework, DeviceDescriptor transitively).
-- NuGet: OneDevice.Master.IoLink.Testing 3.6.0, OneDevice.Master.CanOpen.Testing 3.6.0 (the device test cases; 3.6.0 reports a case's checks in order, before its result, so `testProgress` messages keep their order).
+- NuGet: OneDevice.Master.IoLink 3.7.0, OneDevice.Master.CanOpen 3.7.0 (bring Module, Framework, DeviceDescriptor transitively).
+- NuGet: OneDevice.Master.IoLink.Testing 3.7.0, OneDevice.Master.CanOpen.Testing 3.7.0 (all device test cases; checks are reported in order, before the case's result, so `testProgress` messages keep their order).
 
 ## Open issues
 - Master type `JsonIntegration` (any IO-Link JSON Integration REST master) always uses the default profile (`/iolink/v2`, no authentication); there is no profile choice yet, so masters that serve only `/iolink/v1` or need authentication are found but not supported.
