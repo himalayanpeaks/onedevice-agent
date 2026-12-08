@@ -69,7 +69,7 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 
 ## Dependencies
 - NuGet: OneDevice.Master.IoLink 3.4.1, OneDevice.Master.CanOpen 3.4.1 (bring Module, Framework, DeviceDescriptor transitively).
-- NuGet: OneDevice.Master.IoLink.Testing 3.5.0, OneDevice.Master.CanOpen.Testing 3.5.0 (the device test cases).
+- NuGet: OneDevice.Master.IoLink.Testing 3.6.0, OneDevice.Master.CanOpen.Testing 3.6.0 (the device test cases; 3.6.0 reports a case's checks in order, before its result, so `testProgress` messages keep their order).
 
 ## Open issues
 - The local API has no user accounts: anyone on the PC who knows the key can read and write sensors.
