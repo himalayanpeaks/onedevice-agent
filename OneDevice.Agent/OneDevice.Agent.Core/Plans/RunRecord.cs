@@ -148,8 +148,10 @@ public sealed record RunListItem(
     DateTimeOffset? StartedAt,
     DateTimeOffset? FinishedAt,
     IReadOnlyList<string> Masters,
-    RunSummary Summary)
+    RunSummary Summary,
+    DateTimeOffset? UploadedAt = null)
 {
-    public static RunListItem From(RunRecord r) => new(r.RunId, r.Plan, r.Label, r.StartedBy, r.Status, r.QueuedAt,
-        r.StartedAt, r.FinishedAt, r.Targets.Select(t => t.Master.Name).ToList(), r.Summary ?? r.Summarize());
+    public static RunListItem From(RunRecord r, DateTimeOffset? uploadedAt = null) => new(r.RunId, r.Plan, r.Label,
+        r.StartedBy, r.Status, r.QueuedAt, r.StartedAt, r.FinishedAt, r.Targets.Select(t => t.Master.Name).ToList(),
+        r.Summary ?? r.Summarize(), uploadedAt);
 }

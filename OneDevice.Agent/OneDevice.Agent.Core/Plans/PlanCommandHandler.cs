@@ -39,7 +39,7 @@ public sealed record StartRunResponse(string RunId, RunStatus Status, int Estima
     public int SchemaVersion => 1;
 }
 
-public sealed record ListRunsRequest(int? Limit = null, string? Plan = null, RunStatus? Status = null);
+public sealed record ListRunsRequest(int? Limit = null, string? Plan = null, RunStatus? Status = null, bool? Uploaded = null);
 
 public sealed record RunListResponse(IReadOnlyList<RunListItem> Runs)
 {
@@ -49,6 +49,18 @@ public sealed record RunListResponse(IReadOnlyList<RunListItem> Runs)
 public sealed record RunIdRequest(string? RunId);
 
 public sealed record CancelRunResponse(bool Cancelled);
+
+/// <summary>Request of markUploaded: the runs the caller has stored.</summary>
+public sealed record MarkUploadedRequest(IReadOnlyList<string>? RunIds);
+
+/// <summary>
+///     Answer of markUploaded: runs now (or already) marked, unknown run ids, and runs not over yet (never marked).
+/// </summary>
+public sealed record MarkUploadedResponse(IReadOnlyList<string> Marked, IReadOnlyList<string> Unknown,
+    IReadOnlyList<string> NotOver)
+{
+    public int SchemaVersion => 1;
+}
 
 /// <summary>A plan that does not fit: 400 with every problem.</summary>
 public sealed record PlanErrorResponse(string Error, IReadOnlyList<PlanError> Errors);
@@ -62,13 +74,14 @@ public sealed record PlanErrorResponse(string Error, IReadOnlyList<PlanError> Er
 ///         <item>getPlan {id} → {plan, yaml}; deletePlan {id} → {deleted}</item>
 ///         <item>previewRun {planId | yaml, devices?} → what would run where, how long, and what is missing</item>
 ///         <item>startRun {planId | yaml, devices?, startedBy?} → {runId, status, estimatedSeconds}; the run is queued</item>
-///         <item>listRuns {limit?, plan?, status?} → {runs}; getRun {runId} → run.json + planYaml; cancelRun {runId} → {cancelled}</item>
+///         <item>listRuns {limit?, plan?, status?, uploaded?} → {runs}; getRun {runId} → run.json + planYaml + uploadedAt; cancelRun {runId} → {cancelled}</item>
+///         <item>markUploaded {runIds} → {marked, unknown, notOver}: the caller (the Portal) has stored these runs</item>
 ///     </list>
 /// </summary>
 public sealed class PlanCommandHandler(PlanStore plans, RunQueue runs)
 {
     private static readonly string[] Methods =
-        ["saveplan", "listplans", "getplan", "deleteplan", "previewrun", "startrun", "listruns", "getrun", "cancelrun"];
+        ["saveplan", "listplans", "getplan", "deleteplan", "previewrun", "startrun", "listruns", "getrun", "cancelrun", "markuploaded"];
 
     public RunQueue Runs => runs;
 
@@ -129,7 +142,7 @@ public sealed class PlanCommandHandler(PlanStore plans, RunQueue runs)
                 if (!string.IsNullOrWhiteSpace(payloadJson) && payloadJson.Trim() != "null" &&
                     !TryParse(payloadJson, out request, out var error))
                     return error!;
-                return CommandResponse.Ok(new RunListResponse(runs.List(request!.Limit ?? 50, request.Plan, request.Status)));
+                return CommandResponse.Ok(new RunListResponse(runs.List(request!.Limit ?? 50, request.Plan, request.Status, request.Uploaded)));
             }
             case "getrun":
             {
@@ -139,12 +152,31 @@ public sealed class PlanCommandHandler(PlanStore plans, RunQueue runs)
                 // run.json plus the exact plan text the run used
                 var json = JsonSerializer.SerializeToNode(run, CloudJson.Options)!.AsObject();
                 json["planYaml"] = runs.Store.GetPlanYaml(run.RunId);
+                if (runs.Store.UploadedAt(run.RunId) is { } uploadedAt)
+                    json["uploadedAt"] = JsonSerializer.SerializeToNode(uploadedAt, CloudJson.Options);
                 return new CommandResponse(200, json.ToJsonString(CloudJson.Options));
             }
             case "cancelrun":
             {
                 if (!TryParse<RunIdRequest>(payloadJson, out var request, out var error)) return error!;
                 return CommandResponse.Ok(new CancelRunResponse(runs.Cancel(request!.RunId ?? "")));
+            }
+            case "markuploaded":
+            {
+                if (!TryParse<MarkUploadedRequest>(payloadJson, out var request, out var error)) return error!;
+                if (request!.RunIds is not { Count: > 0 } ids) return CommandResponse.Error(400, "runIds is required");
+                List<string> marked = [], unknown = [], notOver = [];
+                foreach (var id in ids.Distinct(StringComparer.Ordinal))
+                    // the file on disk decides: a run is over only once its last run.json is written
+                    if (runs.Store.Get(id ?? "") is not { } stored) unknown.Add(id ?? "");
+                    else if (!RunRecord.IsFinal(stored.Status)) notOver.Add(stored.RunId);
+                    else
+                    {
+                        runs.Store.MarkUploaded(stored.RunId);
+                        marked.Add(stored.RunId);
+                    }
+
+                return CommandResponse.Ok(new MarkUploadedResponse(marked, unknown, notOver));
             }
             default:
                 return CommandResponse.Error(404, $"Unknown method '{method}'");

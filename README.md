@@ -48,7 +48,7 @@ CANopen node-IDs, cloud id `can-<usb vid>-<usb pid>-<adapter serial>`).
 | Direct method | `cancelTest` | `{ runId }` → `{ cancelled }`: the run stops; a test case that had written parameters still writes them back |
 | Telemetry | property `messageType=testProgress` | `{ masterId, runId, port, testId, check, caseResult, done, status, result, schemaVersion }`: one message per finished check, one per finished test case, and a last one with the whole result |
 
-| Direct methods | `savePlan`, `listPlans`, `getPlan`, `deletePlan`, `previewRun`, `startRun`, `listRuns`, `getRun`, `cancelRun` | test plans and runs (below); answered on any of the agent's masters and on `/api/local/agent/methods/{method}` |
+| Direct methods | `savePlan`, `listPlans`, `getPlan`, `deletePlan`, `previewRun`, `startRun`, `listRuns`, `getRun`, `cancelRun`, `markUploaded` | test plans and runs (below); answered on any of the agent's masters and on `/api/local/agent/methods/{method}` |
 
 Ports are 0-based in the protocol and shown 1-based on the setup page. ISDU errors are reported as e.g.
 `0x8030` "Parameter value out of range".
@@ -89,7 +89,9 @@ own queue: the website or chat that started it may be closed. One port after ano
 parallel. While a port is tested, writes and other tests on it are refused ("port 2 is busy with run … until about
 21:14 UTC"); reads work. Results are kept in `%ProgramData%\OneDevice\Agent\results\<run id>\` (`plan.yaml`,
 `run.json`, `junit.xml`); plans in `...\plans`. A run that was going on when the agent restarted is marked aborted, not
-resumed. Details: [docs/API.md](docs/API.md).
+resumed. The Portal (local mode) picks up every finished run, also runs that finished while it was closed, stores it in
+its database and then marks it uploaded (`...\uploads\<run id>.json`; the run's own files stay unchanged). Details:
+[docs/API.md](docs/API.md).
 
 ## Cloud authentication
 
