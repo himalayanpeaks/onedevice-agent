@@ -272,8 +272,15 @@ public class ScheduleTests
         bench.Scheduler.Start();
         await WaitAsync(() => File.Exists(bench.StatePath));
 
-        bench.Clock.Advance(TimeSpan.FromSeconds(30)); // 22:00:00 Berlin
-        await WaitAsync(() => bench.Queue.List(50, null, null, null).Count == 1);
+        // step to 22:00 Berlin and a little past it (within the grace): the loop may register its timer only after a
+        // step, so one big step could pass before the timer exists
+        for (var i = 0; i < 18 && bench.Queue.List(50, null, null, null).Count == 0; i++)
+        {
+            bench.Clock.Advance(TimeSpan.FromSeconds(5));
+            await WaitAsync(() => bench.Queue.List(50, null, null, null).Count == 1, 20);
+        }
+
+        Assert.Single(bench.Queue.List(50, null, null, null));
         Assert.Equal("schedule", bench.Queue.List(50, null, null, null)[0].StartedBy.Kind);
         await bench.Queue.WhenIdleAsync(TimeSpan.FromSeconds(10));
     }
@@ -307,10 +314,10 @@ public class ScheduleTests
 
     private static DateTimeOffset Utc(string text) => DateTimeOffset.Parse(text + "Z", System.Globalization.CultureInfo.InvariantCulture);
 
-    private static async Task WaitAsync(Func<bool> condition)
+    private static async Task WaitAsync(Func<bool> condition, int? tries = null)
     {
-        for (var i = 0; i < 500 && !condition(); i++) await Task.Delay(10);
-        Assert.True(condition());
+        for (var i = 0; i < (tries ?? 500) && !condition(); i++) await Task.Delay(10);
+        if (tries == null) Assert.True(condition());
     }
 
     private static DeviceSnapshot Ub6000() =>
