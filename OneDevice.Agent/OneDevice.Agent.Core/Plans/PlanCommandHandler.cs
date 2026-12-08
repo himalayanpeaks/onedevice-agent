@@ -5,8 +5,11 @@ using OneDevice.Master.Testing;
 
 namespace OneDevice.Agent.Core.Plans;
 
-/// <summary>Request of savePlan: the plan as YAML.</summary>
-public sealed record SavePlanRequest(string? Yaml);
+/// <summary>
+///     Request of savePlan: the plan as YAML, and optionally device descriptions of its sensors. They are cached so a
+///     scheduled run (which no caller hands descriptions to) finds them.
+/// </summary>
+public sealed record SavePlanRequest(string? Yaml, IReadOnlyList<DeviceSnapshot>? Devices = null);
 
 /// <summary>Request of getPlan / deletePlan: the plan's id (or name).</summary>
 public sealed record PlanIdRequest(string? Id);
@@ -69,8 +72,8 @@ public sealed record PlanErrorResponse(string Error, IReadOnlyList<PlanError> Er
 ///     The agent's plan and run commands. They belong to the agent, not to one master, so they answer on any of the
 ///     agent's masters (IoT Hub direct method, /api/local/masters/{id}/methods/{method}) and on /api/local/agent/methods/{method}.
 ///     <list type="bullet">
-///         <item>savePlan {yaml} → {plan, yaml}, or 400 {error, errors[{path, message, line}]}</item>
-///         <item>listPlans → {plans}</item>
+///         <item>savePlan {yaml, devices?} → {plan, yaml}, or 400 {error, errors[{path, message, line}]}</item>
+///         <item>listPlans → {plans}; each plan with schedule, notify, nextRunAt and lastSlot</item>
 ///         <item>getPlan {id} → {plan, yaml}; deletePlan {id} → {deleted}</item>
 ///         <item>previewRun {planId | yaml, devices?} → what would run where, how long, and what is missing</item>
 ///         <item>startRun {planId | yaml, devices?, startedBy?} → {runId, status, estimatedSeconds}; the run is queued</item>
@@ -78,12 +81,15 @@ public sealed record PlanErrorResponse(string Error, IReadOnlyList<PlanError> Er
 ///         <item>markUploaded {runIds} → {marked, unknown, notOver}: the caller (the Portal) has stored these runs</item>
 ///     </list>
 /// </summary>
-public sealed class PlanCommandHandler(PlanStore plans, RunQueue runs)
+public sealed class PlanCommandHandler(PlanStore plans, RunQueue runs, PlanScheduler? scheduler = null)
 {
     private static readonly string[] Methods =
         ["saveplan", "listplans", "getplan", "deleteplan", "previewrun", "startrun", "listruns", "getrun", "cancelrun", "markuploaded"];
 
     public RunQueue Runs => runs;
+
+    /// <summary>Starts scheduled plans; null when this handler has none (tests).</summary>
+    public PlanScheduler? Scheduler => scheduler;
 
     public static bool Handles(string method) => Methods.Contains(method.ToLowerInvariant());
 
@@ -99,21 +105,29 @@ public sealed class PlanCommandHandler(PlanStore plans, RunQueue runs)
                 if (!TryParse<SavePlanRequest>(payloadJson, out var request, out var error)) return error!;
                 if (TestPlanParser.Parse(request!.Yaml, out var errors) is not { } plan) return Invalid(errors);
                 if (PlanResolver.Resolve(plan, runs.Sessions, out errors, runs.Available) == null) return Invalid(errors);
-                return CommandResponse.Ok(new PlanResponse(plans.Save(plan), plan.Yaml));
+                if (Devices(new StartRunRequest(Devices: request.Devices), out error) is not { } devices) return error!;
+                foreach (var device in devices) runs.Devices.Put(device);
+                var saved = Describe(plans.Save(plan), plan);
+                scheduler?.Wake();
+                return CommandResponse.Ok(new PlanResponse(saved, plan.Yaml));
             }
             case "listplans":
-                return CommandResponse.Ok(new PlanListResponse(plans.List()));
+                return CommandResponse.Ok(new PlanListResponse(plans.Plans()
+                    .Select(p => Describe(plans.List().First(i => i.Id == p.Plan.Id), p.Plan)).ToList()));
             case "getplan":
             {
                 if (!TryParse<PlanIdRequest>(payloadJson, out var request, out var error)) return error!;
                 return plans.Get(request!.Id ?? "") is { } stored
-                    ? CommandResponse.Ok(new PlanResponse(plans.List().First(p => p.Id == stored.Plan.Id), stored.Plan.Yaml))
+                    ? CommandResponse.Ok(new PlanResponse(
+                        Describe(plans.List().First(p => p.Id == stored.Plan.Id), stored.Plan), stored.Plan.Yaml))
                     : CommandResponse.Error(404, $"Unknown plan '{request.Id}'");
             }
             case "deleteplan":
             {
                 if (!TryParse<PlanIdRequest>(payloadJson, out var request, out var error)) return error!;
-                return CommandResponse.Ok(new DeletePlanResponse(plans.Delete(request!.Id ?? "")));
+                var deleted = plans.Delete(request!.Id ?? "");
+                if (deleted) scheduler?.Wake();
+                return CommandResponse.Ok(new DeletePlanResponse(deleted));
             }
             case "previewrun":
             {
@@ -182,6 +196,14 @@ public sealed class PlanCommandHandler(PlanStore plans, RunQueue runs)
                 return CommandResponse.Error(404, $"Unknown method '{method}'");
         }
     }
+
+    /// <summary>Next run and last slot from the scheduler; without one, the next run is computed here.</summary>
+    private PlanInfo Describe(PlanInfo info, TestPlan plan) => scheduler != null
+        ? scheduler.Describe(info, plan)
+        : info with
+        {
+            NextRunAt = plan.Schedule is { } s ? ScheduleClock.NextAfter(s, DateTimeOffset.UtcNow, s.Zone()) : null
+        };
 
     private TestPlan? PlanOf(StartRunRequest request, out CommandResponse? error)
     {

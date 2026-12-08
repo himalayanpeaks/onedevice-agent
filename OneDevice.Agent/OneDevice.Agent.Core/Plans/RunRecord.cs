@@ -101,6 +101,10 @@ public sealed class RunRecord
 
     public required string PlanId { get; set; }
     public string? Label { get; set; }
+
+    /// <summary>The plan's notify list when the run was queued (the Portal mails the report to it); null = nobody.</summary>
+    public List<string>? Notify { get; set; }
+
     public required RunStarter StartedBy { get; set; }
     public RunStatus Status { get; set; }
     public DateTimeOffset QueuedAt { get; set; }

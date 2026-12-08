@@ -104,7 +104,11 @@ public sealed class AgentRuntime(
                 new RunAgent(_config.AgentId.Value.ToString(), AgentVersion, Environment.MachineName), time,
                 loggerFactory.CreateLogger<RunQueue>());
             queue.Start();
-            Plans = new PlanCommandHandler(new PlanStore(System.IO.Path.Combine(DataPath, "plans")), queue);
+            var planStore = new PlanStore(System.IO.Path.Combine(DataPath, "plans"));
+            var scheduler = new PlanScheduler(planStore, queue, System.IO.Path.Combine(DataPath, "schedule.json"), time,
+                loggerFactory.CreateLogger<PlanScheduler>());
+            Plans = new PlanCommandHandler(planStore, queue, scheduler);
+            scheduler.Start();
             // Registered before the USB identity was stored: take it from the DPS registration id.
             var filled = _config.Masters.Where(MasterPortResolver.BackfillFromRegistration).ToList();
             foreach (var master in filled)
@@ -240,7 +244,9 @@ public sealed class AgentRuntime(
 
     public async ValueTask DisposeAsync()
     {
-        // Runs first: their running cases restore what they wrote while the masters are still there.
+        // The scheduler first (no new runs), then the runs: their running cases restore what they wrote while the
+        // masters are still there.
+        if (Plans?.Scheduler != null) await Plans.Scheduler.DisposeAsync().ConfigureAwait(false);
         if (Runs != null) await Runs.DisposeAsync().ConfigureAwait(false);
         List<MasterRuntime> all;
         lock (_runtimes)
