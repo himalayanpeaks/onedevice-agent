@@ -22,9 +22,22 @@ internal static class PlanJson
     }
 }
 
-/// <summary>A stored plan: its id (file name), name, label and targets, and when it was saved.</summary>
+/// <summary>
+///     A stored plan: its id (file name), name, label and targets, when it was saved, its schedule and notify list,
+///     when the agent starts it next (UTC, null without a schedule) and what happened at its last scheduled slot.
+/// </summary>
 public sealed record PlanInfo(string Id, string Name, string? Label, IReadOnlyList<PlanTargetInfo> Targets,
-    DateTimeOffset SavedAt);
+    DateTimeOffset SavedAt, PlanScheduleInfo? Schedule = null, IReadOnlyList<string>? Notify = null,
+    DateTimeOffset? NextRunAt = null, ScheduleSlot? LastSlot = null);
+
+/// <summary>A plan's schedule as written (daily times "HH:mm", days mon … sun or null, time zone) and as text.</summary>
+public sealed record PlanScheduleInfo(IReadOnlyList<string> Daily, IReadOnlyList<string>? Days, string? TimeZone,
+    string Text)
+{
+    public static PlanScheduleInfo From(PlanSchedule s) => new(
+        s.Times.Select(t => t.ToString("HH:mm", CultureInfo.InvariantCulture)).ToList(), s.DayNames, s.TimeZone,
+        s.Text());
+}
 
 /// <summary>A target of a stored plan as written: "all" or the list.</summary>
 public sealed record PlanTargetInfo(string Master, object Ports, object Tests)
@@ -55,14 +68,19 @@ public sealed class PlanStore(string directory)
             : null;
     }
 
-    public IReadOnlyList<PlanInfo> List()
+    public IReadOnlyList<PlanInfo> List() => Plans()
+        .Select(p => Info(p.Plan, p.SavedAt.UtcDateTime))
+        .ToList();
+
+    /// <summary>Every stored plan that still parses, with when it was saved, by name.</summary>
+    public IReadOnlyList<(TestPlan Plan, DateTimeOffset SavedAt)> Plans()
     {
         if (!System.IO.Directory.Exists(Directory)) return [];
         return System.IO.Directory.GetFiles(Directory, "*.yaml")
             .Select(f => Get(Path.GetFileNameWithoutExtension(f)))
             .Where(p => p != null)
-            .Select(p => Info(p!.Value.Plan, p.Value.SavedAt.UtcDateTime))
-            .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(p => p!.Value)
+            .OrderBy(p => p.Plan.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
 
@@ -77,7 +95,8 @@ public sealed class PlanStore(string directory)
     private string PathOf(string id) => Path.Combine(Directory, id + ".yaml");
 
     private static PlanInfo Info(TestPlan plan, DateTime savedUtc) => new(plan.Id, plan.Name, plan.Label,
-        plan.Targets.Select(PlanTargetInfo.From).ToList(), new DateTimeOffset(savedUtc, TimeSpan.Zero));
+        plan.Targets.Select(PlanTargetInfo.From).ToList(), new DateTimeOffset(savedUtc, TimeSpan.Zero),
+        plan.Schedule is { } s ? PlanScheduleInfo.From(s) : null, plan.Notify);
 }
 
 /// <summary>A device description as the caller sent it, with the version of the IODD or EDS it was built from.</summary>

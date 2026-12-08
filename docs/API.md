@@ -79,6 +79,11 @@ targets:                         # at least one
     ports: all                   # all = every port with a sensor when the run starts; or [1, 2, 4]
                                  #   (IO-Link ports from 1 as on the setup page; CANopen node-IDs)
     tests: all                   # all = every case without a userAction that fits the sensor; or [SDCI_TC_0149, ...]
+schedule:                        # optional (since 0.17.0): the agent starts the plan on its own
+  daily: "22:00"                 # 24 h "HH:mm", or a list ["06:00", "22:00"]
+  days: [mon, tue, wed, thu, fri]  # optional: mon … sun; left out = every day
+  timeZone: Europe/Berlin        # optional: IANA id (Windows ids work too); left out = the agent PC's time zone
+notify: [anna@example.com]       # optional (since 0.17.0): who gets the report e-mail of each run (sent by the Portal); at most 20
 ```
 Checked on `savePlan`, `previewRun` and `startRun`; every problem is reported at once as 400
 `{ error, errors: [{ path: "targets[0].ports[1]", message, line? }] }`: YAML syntax (with line), unknown keys (with a
@@ -86,7 +91,23 @@ Checked on `savePlan`, `previewRun` and `startRun`; every problem is reported at
 set up as sensor ports, the same port twice, unknown test ids or ids of the other protocol, cases with a `userAction`
 (`SDCI_TC_0318` needs a person at the sensor and never runs from a plan). `previewRun`/`startRun` also check what is
 plugged in now: a port without a sensor, a sensor without a device description, or a sensor that changed; `startRun`
-then runs nothing.
+then runs nothing. `schedule` and `notify` are checked too: times, days, the time zone, and every address
+(`notify[1]: 'x' is not an e-mail address`).
+
+**Schedules (since 0.17.0).** A plan without `schedule` runs only when started. With one, the agent's scheduler starts
+it with `startedBy: { kind: "schedule", name: "Mon–Fri 22:00 Europe/Berlin" }`, also with the Portal and the chat
+closed. Queue and port locks work as for any run.
+- Times are local to the plan's time zone and follow daylight saving: "22:00 Europe/Berlin" is 22:00 in summer and
+  winter. A time that does not exist that night (clocks go forward, 02:30) runs at the end of the gap (03:00); a time
+  that happens twice (clocks go back) runs once, at the first occurrence.
+- A slot is started when the scheduler sees it within 2 minutes. A slot that passed while the agent was off (or the PC
+  slept) is **not** run later; it is logged ("missed the slot at …") and recorded as the plan's `lastSlot`.
+- If the plan's previous run is still queued or running, the slot is skipped and logged (`lastSlot.outcome: skipped`).
+- If the run cannot be queued (no sensor, no device description), the slot is logged as `failed` with the reason.
+- A plan saved after a slot's time does not run that slot. Saving or deleting a plan wakes the scheduler.
+- `<data>/schedule.json` keeps the last check and the last slot per plan, so missed slots are found after a restart.
+- Scheduled runs send no device descriptions: the agent uses its cache. `savePlan` therefore takes `devices` too and
+  caches them (the Portal sends them when it saves a scheduled plan).
 
 **Device descriptions.** As with `runTest`, the caller sends the snapshots (`DeviceModel`) with `previewRun`/`startRun`
 in `devices: [{ device, descriptorVersion? }]` (`descriptorVersion` = the IODD/EDS version, recorded per sensor). The
@@ -94,8 +115,8 @@ agent keeps the newest per protocol/vendor/device in `<data>/devices/`, so later
 
 | Method | Request | Response |
 |---|---|---|
-| `savePlan` | `{ yaml }` | `{ plan: { id, name, label, targets, savedAt }, yaml }`; the same name replaces the plan |
-| `listPlans` | none | `{ plans }` |
+| `savePlan` | `{ yaml, devices? }` | `{ plan: { id, name, label, targets, savedAt, schedule?, notify, nextRunAt?, lastSlot? }, yaml }`; the same name replaces the plan; `devices` are cached for scheduled runs (since 0.17.0) |
+| `listPlans` | none | `{ plans }`; each with `schedule: { daily: ["22:00"], days: ["mon", …] \| null, timeZone, text }`, `notify`, `nextRunAt` (UTC) and `lastSlot: { slot, outcome: started \| skipped \| missed \| failed, runId?, message? }` (since 0.17.0) |
 | `getPlan` | `{ id }` (id or name) | `{ plan, yaml }`, 404 when unknown |
 | `deletePlan` | `{ id }` | `{ deleted }` (runs keep their own copy) |
 | `previewRun` | `{ planId \| yaml, devices? }` | `{ planId, plan, label, estimatedSeconds, canStart, ports: [{ masterId, master, port, sensor?, tests: [{ id, name, writes }], estimatedSeconds, problem?, busy?, needsDevice? }] }`; runs nothing |
@@ -124,8 +145,9 @@ results\<run id>\                run id = UTC start + 6 hex digits, e.g. 2026120
   junit.xml                      written at the end: one <testsuite> per port in one <testsuites>
   devices\*.json                 the device descriptions the run used
 uploads\<run id>.json            { uploadedAt }: the run was stored by the Portal (markUploaded, since 0.16.0)
+schedule.json                    the scheduler's last check and each plan's last slot (since 0.17.0)
 ```
-`run.json`: `{ schemaVersion: 1, runId, plan, planId, label, startedBy: { kind, name }, status, queuedAt, startedAt,
+`run.json`: `{ schemaVersion: 1, runId, plan, planId, label, notify? (the plan's list when queued, since 0.17.0), startedBy: { kind, name }, status, queuedAt, startedAt,
 finishedAt, note, agent: { id, version, machine }, testPackages: { "OneDevice.Master.IoLink.Testing": "3.7.0", ... },
 estimatedSeconds, summary: { ports, passed, failed, skipped, portErrors }, targets: [{ master: { id, name, type,
 protocol }, ports: [{ port, status, error, testIds, estimatedSeconds, startedAt, finishedAt, sensor: { vendorId,
@@ -165,7 +187,9 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 ## Open issues
 - Plan runs send no progress telemetry or stream messages yet; callers poll `getRun`.
 - Results go to the Portal's database only in local mode (the Portal picks them up over /api/local); upload through IoT
-  Hub comes with the Azure deployment. Schedules and e-mail are step 3.
+  Hub comes with the Azure deployment.
+- Schedules know daily times and weekdays only (no intervals, no dates, no cron). The scheduler's outcomes are in the
+  log and in `lastSlot`; there is no telemetry for them yet.
 - Master type `JsonIntegration` (any IO-Link JSON Integration REST master) always uses the default profile (`/iolink/v2`, no authentication); there is no profile choice yet, so masters that serve only `/iolink/v1` or need authentication are found but not supported.
 - A `JsonIntegration` master gets a UID (and can be registered through the Portal) only when it answers EtherNet/IP ListIdentity or reports a 4-digit hex `productId`; the spec's `productId` is free text, so many masters need a connection string instead.
 - The local API has no user accounts: anyone on the PC who knows the key can read and write sensors.

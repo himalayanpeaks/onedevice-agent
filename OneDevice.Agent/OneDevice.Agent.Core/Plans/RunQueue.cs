@@ -161,6 +161,7 @@ public sealed class RunQueue : IAsyncDisposable
             Plan = request.Plan.Name,
             PlanId = request.Plan.Id,
             Label = request.Plan.Label,
+            Notify = request.Plan.Notify.Count > 0 ? request.Plan.Notify.ToList() : null,
             StartedBy = request.StartedBy,
             Status = RunStatus.Queued,
             QueuedAt = _time.GetUtcNow(),
@@ -201,6 +202,15 @@ public sealed class RunQueue : IAsyncDisposable
         _logger.LogInformation("Run {RunId} of plan {Plan} queued by {By}: {Ports} port(s)", record.RunId,
             record.Plan, record.StartedBy, jobs.Count);
         return Clone(run);
+    }
+
+    /// <summary>The id of a queued or running run of the plan (id or name), or null when none is going.</summary>
+    public string? ActiveRunOf(string plan)
+    {
+        var id = TestPlan.Slug(plan);
+        lock (_gate)
+            return _active.Values.FirstOrDefault(r => string.Equals(r.Record.PlanId, id, StringComparison.Ordinal))
+                ?.Record.RunId;
     }
 
     /// <summary>A run as it is now (while running: with the current port and case), or null.</summary>

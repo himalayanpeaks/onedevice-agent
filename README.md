@@ -82,7 +82,16 @@ targets:
   - master: Comtrol      # master name or id
     ports: all           # or [1, 2]: ports from 1 as on the setup page; CANopen node-IDs
     tests: all           # or [SDCI_TC_0149, SDCI_TC_0152]
+schedule:                # optional: the agent starts the plan on its own
+  daily: "22:00"         # or ["06:00", "22:00"]
+  days: [mon, tue, wed, thu, fri]   # optional, default every day
+  timeZone: Europe/Berlin           # optional, default the PC's time zone
+notify: [anna@example.com]          # optional: the Portal e-mails the report of each run
 ```
+
+A scheduled plan runs at its local time, also across daylight-saving changes, with the Portal and chat closed. A time
+missed while the agent was off is not run later (it is logged), and a time is skipped while the plan's previous run
+still goes. The e-mail is sent by the Portal from its own account (see the Portal's README, "E-mail").
 
 The agent checks the plan (unknown masters, ports or test ids are reported before anything runs), and runs it from its
 own queue: the website or chat that started it may be closed. One port after another per master, masters in

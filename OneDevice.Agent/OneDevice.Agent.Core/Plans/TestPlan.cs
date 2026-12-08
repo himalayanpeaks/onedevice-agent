@@ -14,11 +14,22 @@ namespace OneDevice.Agent.Core.Plans;
 ///   - master: Comtrol        # the agent's master id or name
 ///     ports: all             # or [1, 2, 4]: IO-Link ports from 1 as on the setup page, CANopen node-IDs
 ///     tests: all             # or [SDCI_TC_0149, SDCI_TC_0152]
+/// schedule:                  # optional: the agent starts the plan on its own
+///   daily: "22:00"           # or ["06:00", "22:00"]
+///   days: [mon, tue, wed, thu, fri]   # optional, default every day
+///   timeZone: Europe/Berlin  # optional, default the PC's time zone
+/// notify: [anna@example.com] # optional: the Portal mails the report of each run
 ///     </code>
 /// </summary>
 /// <param name="Yaml">The plan text exactly as it was given; a run keeps a copy of it.</param>
 public sealed record TestPlan(string Name, string? Label, IReadOnlyList<PlanTarget> Targets, string Yaml)
 {
+    /// <summary>When the agent starts the plan on its own; null = only when started.</summary>
+    public PlanSchedule? Schedule { get; init; }
+
+    /// <summary>Who gets the report e-mail of each run (sent by the Portal); empty = nobody.</summary>
+    public IReadOnlyList<string> Notify { get; init; } = [];
+
     /// <summary>The plan's id and file name: its name in lower case, runs of other characters as one '-'.</summary>
     public string Id => Slug(Name);
 
@@ -58,8 +69,10 @@ public sealed record PlanError(string Path, string Message, int? Line = null)
 public static class TestPlanParser
 {
     public const string All = "all";
-    private static readonly string[] PlanKeys = ["name", "label", "targets"];
+    public const int MaxNotify = 20;
+    private static readonly string[] PlanKeys = ["name", "label", "targets", "schedule", "notify"];
     private static readonly string[] TargetKeys = ["master", "ports", "tests"];
+    private static readonly string[] ScheduleKeys = ["daily", "days", "timeZone"];
 
     /// <summary>The plan, or null and every error found (parsing does not stop at the first).</summary>
     public static TestPlan? Parse(string? yaml, out IReadOnlyList<PlanError> errors)
@@ -119,8 +132,145 @@ public static class TestPlanParser
                 break;
         }
 
-        return found.Count == 0 ? new TestPlan(name!.Trim(), label?.Trim() is { Length: > 0 } l ? l : null, targets, yaml) : null;
+        var schedule = Value(root, "schedule") is { } scheduleNode ? Schedule(scheduleNode, found) : null;
+        var notify = Notify(Value(root, "notify"), found);
+
+        return found.Count == 0
+            ? new TestPlan(name!.Trim(), label?.Trim() is { Length: > 0 } l ? l : null, targets, yaml)
+            {
+                Schedule = schedule,
+                Notify = notify
+            }
+            : null;
     }
+
+    private static PlanSchedule? Schedule(YamlNode node, List<PlanError> errors)
+    {
+        if (node is not YamlMappingNode mapping)
+        {
+            errors.Add(new PlanError("schedule", "must be a mapping such as { daily: \"22:00\", days: [mon, tue], timeZone: Europe/Berlin }.", Line(node)));
+            return null;
+        }
+
+        var before = errors.Count;
+        CheckKeys(mapping, ScheduleKeys, "schedule.", errors);
+
+        var times = new List<TimeOnly>();
+        switch (Value(mapping, "daily"))
+        {
+            case null:
+                errors.Add(new PlanError("schedule.daily", "is missing: write a time such as \"22:00\".", Line(mapping)));
+                break;
+            case YamlScalarNode scalar:
+                AddTime(scalar, "schedule.daily", times, errors);
+                break;
+            case YamlSequenceNode { Children.Count: 0 } empty:
+                errors.Add(new PlanError("schedule.daily", "is empty: write at least one time such as \"22:00\".", Line(empty)));
+                break;
+            case YamlSequenceNode list:
+                for (var i = 0; i < list.Children.Count; i++)
+                    if (list.Children[i] is YamlScalarNode item) AddTime(item, $"schedule.daily[{i}]", times, errors);
+                    else errors.Add(new PlanError($"schedule.daily[{i}]", "must be a time such as \"22:00\".", Line(list.Children[i])));
+                break;
+            case var other:
+                errors.Add(new PlanError("schedule.daily", "must be a time such as \"22:00\" or a list of times.", Line(other)));
+                break;
+        }
+
+        List<DayOfWeek>? days = null;
+        switch (Value(mapping, "days"))
+        {
+            case null:
+                break;
+            case YamlScalarNode { Value: var every } when IsAll(every):
+                break;
+            case YamlScalarNode scalar:
+                days = [];
+                AddDay(scalar, "schedule.days", days, errors);
+                break;
+            case YamlSequenceNode { Children.Count: 0 } empty:
+                errors.Add(new PlanError("schedule.days", "is empty: leave it out for every day, or list days such as [mon, fri].", Line(empty)));
+                break;
+            case YamlSequenceNode list:
+                days = [];
+                for (var i = 0; i < list.Children.Count; i++)
+                    if (list.Children[i] is YamlScalarNode item) AddDay(item, $"schedule.days[{i}]", days, errors);
+                    else errors.Add(new PlanError($"schedule.days[{i}]", "must be a day: mon, tue, wed, thu, fri, sat or sun.", Line(list.Children[i])));
+                break;
+            case var other:
+                errors.Add(new PlanError("schedule.days", "must be a list of days such as [mon, tue, wed, thu, fri].", Line(other)));
+                break;
+        }
+
+        var zone = Scalar(mapping, "timeZone", "schedule.timeZone", errors, required: false)?.Trim();
+        if (zone != null && !TimeZoneInfo.TryFindSystemTimeZoneById(zone, out _))
+            errors.Add(new PlanError("schedule.timeZone",
+                $"'{zone}' is not a known time zone: write an IANA id such as Europe/Berlin.", Line(mapping, "timeZone")));
+
+        if (errors.Count != before) return null;
+        times.Sort();
+        days?.Sort((a, b) => PlanSchedule.DayIndex(a).CompareTo(PlanSchedule.DayIndex(b)));
+        return new PlanSchedule(times, days is { Count: > 0 and < 7 } ? days : null, zone);
+    }
+
+    private static void AddTime(YamlScalarNode node, string path, List<TimeOnly> times, List<PlanError> errors)
+    {
+        var text = node.Value?.Trim() ?? "";
+        if (!TimeOnly.TryParseExact(text, ["H:mm", "HH:mm"], System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var time))
+            errors.Add(new PlanError(path, $"'{text}' is not a time: write 24-hour \"HH:mm\" such as \"22:00\".", Line(node)));
+        else if (times.Contains(time))
+            errors.Add(new PlanError(path, $"{time:HH:mm} is listed twice.", Line(node)));
+        else times.Add(time);
+    }
+
+    private static void AddDay(YamlScalarNode node, string path, List<DayOfWeek> days, List<PlanError> errors)
+    {
+        var text = node.Value?.Trim() ?? "";
+        if (PlanSchedule.ParseDay(text) is not { } day)
+            errors.Add(new PlanError(path, $"'{text}' is not a day: write mon, tue, wed, thu, fri, sat or sun.", Line(node)));
+        else if (days.Contains(day))
+            errors.Add(new PlanError(path, $"{text} is listed twice.", Line(node)));
+        else days.Add(day);
+    }
+
+    private static IReadOnlyList<string> Notify(YamlNode? node, List<PlanError> errors)
+    {
+        List<(YamlNode Node, string Path)>? items = node switch
+        {
+            null => [],
+            YamlScalarNode { Value: var v } when string.IsNullOrWhiteSpace(v) => [],
+            YamlScalarNode scalar => [(scalar, "notify")],
+            YamlSequenceNode list => list.Children.Select((c, i) => (c, $"notify[{i}]")).ToList(),
+            _ => null
+        };
+        if (items == null)
+        {
+            errors.Add(new PlanError("notify", "must be a list of e-mail addresses.", Line(node!)));
+            return [];
+        }
+
+        var addresses = new List<string>();
+        foreach (var (item, path) in items)
+        {
+            var text = item is YamlScalarNode { Value: { } v } ? v.Trim() : "";
+            if (!IsEmail(text))
+                errors.Add(new PlanError(path, $"'{(item is YamlScalarNode ? text : Text(item))}' is not an e-mail address.", Line(item)));
+            else if (addresses.Contains(text, StringComparer.OrdinalIgnoreCase))
+                errors.Add(new PlanError(path, $"{text} is listed twice.", Line(item)));
+            else addresses.Add(text);
+        }
+
+        if (addresses.Count > MaxNotify)
+            errors.Add(new PlanError("notify", $"lists {addresses.Count} addresses; at most {MaxNotify}.", Line(node!)));
+        return addresses;
+    }
+
+    /// <summary>A single address such as anna@example.com (no display name, no list).</summary>
+    public static bool IsEmail(string text) =>
+        text.Length is > 2 and <= 254 && !text.Any(char.IsWhiteSpace) && text.Count(c => c == '@') == 1 &&
+        System.Net.Mail.MailAddress.TryCreate(text, out var address) && address.Address == text &&
+        address.Host.Contains('.') && !address.Host.StartsWith('.') && !address.Host.EndsWith('.');
 
     private static PlanTarget? Target(YamlNode node, string path, List<PlanError> errors)
     {
