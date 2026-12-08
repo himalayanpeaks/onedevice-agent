@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Agent.Core.Plans;
 using OneDevice.Agent.Core.Runtime;
 using OneDevice.Agent.Core.Testing;
 
@@ -17,13 +18,16 @@ namespace OneDevice.Agent.Core.Local;
 ///     Process data and port events are pushed by the stream endpoint all the time, so startProcessData /
 ///     stopProcessData only report that streaming is on and change nothing (no cloud messages are involved).
 /// </remarks>
+/// <param name="plans">The agent's plan and run commands (resolved per call: the runtime creates them at start).</param>
 public sealed class LocalAgentApi(
     Func<IEnumerable<IMasterSession>> sessions,
     string agentVersion,
-    TestRunRegistry? tests = null)
+    TestRunRegistry? tests = null,
+    PortLocks? locks = null,
+    Func<PlanCommandHandler?>? plans = null)
 {
     public LocalAgentApi(AgentRuntime runtime) : this(() => runtime.Masters.Select(m => m.Session),
-        AgentRuntime.AgentVersion, runtime.Tests)
+        AgentRuntime.AgentVersion, runtime.Tests, runtime.Locks, () => runtime.Plans)
     {
     }
 
@@ -31,9 +35,9 @@ public sealed class LocalAgentApi(
     public TestRunRegistry? Tests => tests;
 
     public IReadOnlyList<MasterReport> GetMasters() =>
-        sessions().Select(s => MasterReport.From(s, agentVersion)).ToList();
+        sessions().Select(s => MasterReport.From(s, agentVersion, locks)).ToList();
 
-    public MasterReport? GetMaster(string id) => Find(id) is { } session ? MasterReport.From(session, agentVersion) : null;
+    public MasterReport? GetMaster(string id) => Find(id) is { } session ? MasterReport.From(session, agentVersion, locks) : null;
 
     /// <summary>The running session of a master, or null when the id is unknown or not a GUID.</summary>
     public IMasterSession? Find(string id) =>
@@ -51,9 +55,22 @@ public sealed class LocalAgentApi(
                     Math.Max(1, session.Configuration.TelemetryIntervalSeconds),
                     (int)TelemetryGate.KeepAliveInterval.TotalSeconds)));
             default:
-                return new MasterCommandHandler(session, agentVersion, tests: tests)
+                return new MasterCommandHandler(session, agentVersion, tests: tests, locks: locks, plans: plans?.Invoke())
                     .HandleAsync(method, payloadJson, ct);
         }
+    }
+
+    /// <summary>
+    ///     Runs one of the agent's own commands (savePlan, listPlans, getPlan, deletePlan, previewRun, startRun,
+    ///     listRuns, getRun, cancelRun): POST /api/local/agent/methods/{method}.
+    /// </summary>
+    public Task<CommandResponse> InvokeAgentAsync(string method, string payloadJson, CancellationToken ct)
+    {
+        if (plans?.Invoke() is not { } handler)
+            return Task.FromResult(CommandResponse.Error(501, "Test plans are not available"));
+        return PlanCommandHandler.Handles(method)
+            ? handler.HandleAsync(method, payloadJson, ct)
+            : Task.FromResult(CommandResponse.Error(404, $"Unknown agent method '{method}'"));
     }
 }
 

@@ -44,7 +44,9 @@ builder.Services.AddSingleton<MasterDiscovery>(); // "Scan for masters" on the h
 builder.Services.AddSingleton(sp => new AgentRuntime(sp.GetRequiredService<ConfigurationStore>(),
     sp.GetRequiredService<ILoggerFactory>(), scanner: sp.GetRequiredService<ISerialPortScanner>(),
     networkScanner: sp.GetRequiredService<INetworkMasterScanner>(),
-    canScanner: sp.GetRequiredService<ICanAdapterScanner>()));
+    canScanner: sp.GetRequiredService<ICanAdapterScanner>(),
+    // plans, device descriptions and results; default the folder of agent.json (C:\ProgramData\OneDevice\Agent)
+    dataPath: builder.Configuration["Agent:DataPath"] is { Length: > 0 } data ? data : dataDir));
 
 // Registration on the OneDevice website ("Register this master").
 var portalUrl = RegistrationClient.ParsePortalUrl(builder.Configuration["Cloud:PortalUrl"]);

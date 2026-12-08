@@ -15,6 +15,10 @@ namespace OneDevice.Agent.Service;
 ///         <item>GET /api/local/masters/{id} → report of one master</item>
 ///         <item>POST /api/local/masters/{id}/methods/{method} → same request and response as the direct method</item>
 ///         <item>
+///             POST /api/local/agent/methods/{method} → the agent's plan and run commands (savePlan, startRun, getRun,
+///             ...), same request and response as the direct method on any master
+///         </item>
+///         <item>
 ///             GET /api/local/masters/{id}/stream → server-sent events: processData, portEvent and testProgress
 ///             telemetry messages
 ///         </item>
@@ -49,6 +53,14 @@ internal static class LocalApiEndpoints
             using var reader = new StreamReader(request.Body, Encoding.UTF8);
             var payload = await reader.ReadToEndAsync(ct);
             var response = await api.InvokeAsync(id, method, payload, ct);
+            return Results.Content(response.Json, "application/json", Encoding.UTF8, response.Status);
+        });
+        group.MapPost("/agent/methods/{method}", async (string method, HttpRequest request, LocalAgentApi api,
+            CancellationToken ct) =>
+        {
+            using var reader = new StreamReader(request.Body, Encoding.UTF8);
+            var payload = await reader.ReadToEndAsync(ct);
+            var response = await api.InvokeAgentAsync(method, payload, ct);
             return Results.Content(response.Json, "application/json", Encoding.UTF8, response.Status);
         });
         group.MapGet("/masters/{id}/stream", StreamAsync);

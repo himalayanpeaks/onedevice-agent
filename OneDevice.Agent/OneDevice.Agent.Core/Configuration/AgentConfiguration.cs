@@ -3,6 +3,9 @@ namespace OneDevice.Agent.Core.Configuration;
 /// <summary>Everything the agent persists: the masters the customer set up on the local page.</summary>
 public sealed class AgentConfiguration
 {
+    /// <summary>Id of this agent installation, created at the first start; recorded in every test run.</summary>
+    public Guid? AgentId { get; set; }
+
     public List<MasterConfiguration> Masters { get; set; } = [];
 }
 

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Agent.Core.Plans;
 using OneDevice.Master.CanOpen.Testing;
 using OneDevice.Master.IoLink.Testing;
 using OneDevice.Master.Testing;
@@ -40,8 +41,9 @@ public sealed record TestRunState(
 ///     The test runs of this agent: <c>runTest</c> starts one in the background and answers at once with its id,
 ///     progress is pushed as it happens, and <c>getTestRun</c> reports the state until the run is
 ///     <see cref="KeepFinishedFor" /> old. One run per port at a time, so two callers cannot write the same sensor.
+///     With <paramref name="locks" /> a run also holds the port against plan runs and writes.
 /// </summary>
-public sealed class TestRunRegistry(TimeProvider? time = null, ILogger? logger = null)
+public sealed class TestRunRegistry(TimeProvider? time = null, ILogger? logger = null, PortLocks? locks = null)
 {
     /// <summary>A finished run can be read for this long, then it is forgotten.</summary>
     public static readonly TimeSpan KeepFinishedFor = TimeSpan.FromHours(1);
@@ -95,6 +97,23 @@ public sealed class TestRunRegistry(TimeProvider? time = null, ILogger? logger =
 
             run = new Run(Guid.NewGuid().ToString("N"), masterId, port, device,
                 applicable.Select(t => t.Id).ToList(), _time.GetUtcNow());
+            if (locks != null)
+            {
+                var now = _time.GetUtcNow();
+                var estimate = applicable.Sum(t => t.Writes ? RunEstimates.DefaultWriteSeconds : RunEstimates.DefaultReadSeconds);
+                run.PortLock = locks.TryAcquire(masterId, port,
+                    new PortHolder(PortHolderKind.Test, run.RunId, "runTest", null, now, now + TimeSpan.FromSeconds(estimate)),
+                    out var holder);
+                if (run.PortLock == null)
+                {
+                    var display = PortLocks.DisplayPort(session.Type.Protocol, port);
+                    error = holder != null
+                        ? PortLocks.BusyMessage(display, holder)
+                        : $"port {display} is busy with a write; try again in a moment.";
+                    return false;
+                }
+            }
+
             _runs[run.RunId] = run;
         }
 
@@ -164,6 +183,8 @@ public sealed class TestRunRegistry(TimeProvider? time = null, ILogger? logger =
             run.CurrentTestId = null;
         }
 
+        run.PortLock?.Dispose();
+
         Send(new TestProgressMessage(run.MasterId, run.RunId, run.Port, null, null, null, true)
             { Status = run.Status, Result = run.Result });
     }
@@ -231,6 +252,7 @@ public sealed class TestRunRegistry(TimeProvider? time = null, ILogger? logger =
         public CancellationTokenSource Stop { get; } = new();
         public List<TestCaseResult> Finished { get; } = [];
         public Task? Task { get; set; }
+        public IDisposable? PortLock { get; set; }
         public TestRunStatus Status { get; set; } = TestRunStatus.Running;
         public DateTimeOffset? FinishedAt { get; set; }
         public string? CurrentTestId { get; set; }
