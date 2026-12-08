@@ -31,7 +31,9 @@ namespace OneDevice.Agent.Core.Cloud;
 ///         <item>listTests → <see cref="TestCatalogResponse" /> (the device test cases this master's protocol has)</item>
 ///         <item>
 ///             runTest {port, testIds, device} → <see cref="RunTestResponse" />: starts a run in the background and
-///             answers at once; progress arrives as "testProgress" telemetry, the result with getTestRun
+///             answers at once; progress arrives as "testProgress" telemetry, the result with getTestRun. Without
+///             testIds every case runs except those that need the user (a UserAction such as a power cycle), which
+///             run only when asked for by id
 ///         </item>
 ///         <item>getTestRun {runId} → <see cref="TestRunState" /> (kept for an hour after the run)</item>
 ///         <item>cancelTest {runId} → <see cref="CancelTestResponse" /> (written parameters are still restored)</item>
@@ -149,7 +151,7 @@ public sealed class MasterCommandHandler(
                 var available = TestRunRegistry.Available(session.Type.Protocol);
                 var wanted = request.TestIds is { Count: > 0 } ids
                     ? available.Where(t => ids.Contains(t.Id, StringComparer.OrdinalIgnoreCase)).ToList()
-                    : available.ToList();
+                    : available.Where(t => t.UserAction == null).ToList(); // "all" runs unattended: no power cycle
                 if (request.TestIds is { Count: > 0 } asked &&
                     asked.FirstOrDefault(id => wanted.All(t => !string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase)))
                         is { } unknown)
