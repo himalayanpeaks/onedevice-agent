@@ -42,6 +42,11 @@ CANopen node-IDs, cloud id `can-<usb vid>-<usb pid>-<adapter serial>`).
 | Direct method | `setPortMode` | `{ port, mode }` → `{ success, isduError, error }`: port to IO-Link `operate` / `preoperate`, SIO `digitalInput` / `digitalOutput`, or `deactivated` (kept until the agent restarts) |
 
 | Direct method | `sendNmt` | CANopen only: `{ port, command }` → `{ success, error }`: NMT `start`, `stop`, `enterPreOperational`, `resetNode` or `resetCommunication` for node `port` |
+| Direct method | `listTests` | – → `{ protocol, tests: [{ id, name, purpose, reference, writes, userAction }] }`: the device test cases this agent can run (IO-Link Test Specification 10.032, CiA 301) |
+| Direct method | `runTest` | `{ port, testIds, device }` → `{ runId, testIds }`: runs the cases on the port in the background. `device` is the device description (from the IODD or EDS) that the caller sends with the request, so the agent needs no IODD file. Progress arrives as telemetry `testProgress`; one run per port |
+| Direct method | `getTestRun` | `{ runId }` → the run with its results (kept for an hour) |
+| Direct method | `cancelTest` | `{ runId }` → `{ cancelled }`: the run stops; a test case that had written parameters still writes them back |
+| Telemetry | property `messageType=testProgress` | `{ masterId, runId, port, testId, check, caseResult, done, status, result, schemaVersion }`: one message per finished check, one per finished test case, and a last one with the whole result |
 
 Ports are 0-based in the protocol and shown 1-based on the setup page. ISDU errors are reported as e.g.
 `0x8030` "Parameter value out of range".

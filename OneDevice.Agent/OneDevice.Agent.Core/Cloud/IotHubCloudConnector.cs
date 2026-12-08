@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using System.Text.Json;
 using Microsoft.Azure.Devices.Client;
 using Microsoft.Azure.Devices.Provisioning.Client;
@@ -60,6 +60,9 @@ public sealed class IotHubCloudConnector(CloudConfiguration config, ILogger? log
         SendAsync(message, message.MessageType, message.Port, ct);
 
     public Task SendPortEventAsync(PortEventMessage message, CancellationToken ct) =>
+        SendAsync(message, message.MessageType, message.Port, ct);
+
+    public Task SendTestProgressAsync(TestProgressMessage message, CancellationToken ct) =>
         SendAsync(message, message.MessageType, message.Port, ct);
 
     private async Task SendAsync<T>(T message, string messageType, int port, CancellationToken ct)

@@ -1,6 +1,8 @@
 ﻿using System.Text.Json;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Agent.Core.Testing;
 using OneDevice.Master.CanOpen.Products;
+using OneDevice.Master.Testing;
 
 namespace OneDevice.Agent.Core.Cloud;
 
@@ -26,6 +28,13 @@ namespace OneDevice.Agent.Core.Cloud;
 ///             sendNmt {port, command} → {success, error} (CANopen masters only): command start, stop,
 ///             enterPreOperational, resetNode or resetCommunication for node "port"
 ///         </item>
+///         <item>listTests → <see cref="TestCatalogResponse" /> (the device test cases this master's protocol has)</item>
+///         <item>
+///             runTest {port, testIds, device} → <see cref="RunTestResponse" />: starts a run in the background and
+///             answers at once; progress arrives as "testProgress" telemetry, the result with getTestRun
+///         </item>
+///         <item>getTestRun {runId} → <see cref="TestRunState" /> (kept for an hour after the run)</item>
+///         <item>cancelTest {runId} → <see cref="CancelTestResponse" /> (written parameters are still restored)</item>
 ///     </list>
 ///     CANopen masters: "port" is the node-ID, readParameter / writeParameter are SDO transfers (errors in abortCode),
 ///     setPortMode operate / preoperate / deactivated sends NMT start / enter pre-operational / stop.
@@ -34,7 +43,8 @@ public sealed class MasterCommandHandler(
     IMasterSession session,
     string agentVersion,
     Func<Task>? afterRescan = null,
-    IProcessDataStreaming? streaming = null)
+    IProcessDataStreaming? streaming = null,
+    TestRunRegistry? tests = null)
     : ICloudCommandHandler
 {
     public async Task<CommandResponse> HandleAsync(string method, string payloadJson, CancellationToken ct)
@@ -126,10 +136,51 @@ public sealed class MasterCommandHandler(
                 return streaming == null
                     ? CommandResponse.Error(501, "Process data streaming is not available")
                     : CommandResponse.Ok(streaming.StopStreaming());
+            case "listtests":
+                return CommandResponse.Ok(new TestCatalogResponse(ProtocolName,
+                    TestRunRegistry.Catalog(session.Type.Protocol)));
+            case "runtest":
+            {
+                if (tests == null) return CommandResponse.Error(501, "Device testing is not available");
+                if (!TryParse<RunTestRequest>(payloadJson, out var request, out var error)) return error!;
+                if (request!.Device is not { } device) return CommandResponse.Error(400, "device is required");
+                if (device.Protocol != ProtocolName)
+                    return CommandResponse.Error(400, $"device must be a {ProtocolName} device");
+                var available = TestRunRegistry.Available(session.Type.Protocol);
+                var wanted = request.TestIds is { Count: > 0 } ids
+                    ? available.Where(t => ids.Contains(t.Id, StringComparer.OrdinalIgnoreCase)).ToList()
+                    : available.ToList();
+                if (request.TestIds is { Count: > 0 } asked &&
+                    asked.FirstOrDefault(id => wanted.All(t => !string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase)))
+                        is { } unknown)
+                    return CommandResponse.Error(400, $"Unknown test case '{unknown}'");
+                if (!tests.TryStart(session, request.Port, wanted, device, out var started, out var reason))
+                    return CommandResponse.Error(409, reason!);
+                return CommandResponse.Ok(new RunTestResponse(started!.RunId, started.TestIds));
+            }
+            case "gettestrun":
+            {
+                if (tests == null) return CommandResponse.Error(501, "Device testing is not available");
+                if (!TryParse<TestRunRequest>(payloadJson, out var request, out var error)) return error!;
+                return tests.Get(request!.RunId) is { } state
+                    ? CommandResponse.Ok(state)
+                    : CommandResponse.Error(404, $"Unknown test run '{request.RunId}'");
+            }
+            case "canceltest":
+            {
+                if (tests == null) return CommandResponse.Error(501, "Device testing is not available");
+                if (!TryParse<TestRunRequest>(payloadJson, out var request, out var error)) return error!;
+                return CommandResponse.Ok(new CancelTestResponse(tests.Cancel(request!.RunId)));
+            }
             default:
                 return CommandResponse.Error(404, $"Unknown method '{method}'");
         }
     }
+
+    /// <summary>The protocol name the test cases use ("ioLink" or "canOpen").</summary>
+    private string ProtocolName => session.Type.Protocol == MasterProtocol.CanOpen
+        ? TestProtocols.CanOpen
+        : TestProtocols.IoLink;
 
     private static bool TryParse(string json, out ParameterRequest? request, out CommandResponse? error) =>
         TryParse<ParameterRequest>(json, out request, out error);

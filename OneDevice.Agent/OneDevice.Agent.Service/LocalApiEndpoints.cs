@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Local;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Agent.Core.Testing;
 
 namespace OneDevice.Agent.Service;
 
@@ -13,7 +14,10 @@ namespace OneDevice.Agent.Service;
 ///         <item>GET /api/local/masters → reports of all masters (same JSON as the twin's "oneDevice" property)</item>
 ///         <item>GET /api/local/masters/{id} → report of one master</item>
 ///         <item>POST /api/local/masters/{id}/methods/{method} → same request and response as the direct method</item>
-///         <item>GET /api/local/masters/{id}/stream → server-sent events: processData and portEvent telemetry messages</item>
+///         <item>
+///             GET /api/local/masters/{id}/stream → server-sent events: processData, portEvent and testProgress
+///             telemetry messages
+///         </item>
 ///     </list>
 ///     Off unless Agent:LocalApi:Enabled is true. Agent:LocalApi:Key, when set, must be sent in the X-OneDevice-Key header.
 /// </summary>
@@ -76,8 +80,15 @@ internal static class LocalApiEndpoints
         void OnPortEvent(object? sender, PortEvent e) =>
             channel.Writer.TryWrite(JsonSerializer.Serialize(PortEventMessage.From(masterId, e), CloudJson.Options));
 
+        void OnTestProgress(object? sender, TestProgressMessage message)
+        {
+            if (message.MasterId == masterId)
+                channel.Writer.TryWrite(JsonSerializer.Serialize(message, CloudJson.Options));
+        }
+
         session.ProcessDataChanged += OnProcessData;
         session.Events.Added += OnPortEvent;
+        if (api.Tests != null) api.Tests.Progress += OnTestProgress;
         try
         {
             context.Response.ContentType = "text/event-stream";
@@ -116,6 +127,7 @@ internal static class LocalApiEndpoints
         {
             session.ProcessDataChanged -= OnProcessData;
             session.Events.Added -= OnPortEvent;
+            if (api.Tests != null) api.Tests.Progress -= OnTestProgress;
         }
     }
 }

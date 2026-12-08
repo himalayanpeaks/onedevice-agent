@@ -3,6 +3,7 @@ using System.Text;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Masters;
 using OneDevice.Agent.Core.Runtime;
+using OneDevice.Agent.Core.Testing;
 
 namespace OneDevice.Agent.Core.Local;
 
@@ -16,12 +17,18 @@ namespace OneDevice.Agent.Core.Local;
 ///     Process data and port events are pushed by the stream endpoint all the time, so startProcessData /
 ///     stopProcessData only report that streaming is on and change nothing (no cloud messages are involved).
 /// </remarks>
-public sealed class LocalAgentApi(Func<IEnumerable<IMasterSession>> sessions, string agentVersion)
+public sealed class LocalAgentApi(
+    Func<IEnumerable<IMasterSession>> sessions,
+    string agentVersion,
+    TestRunRegistry? tests = null)
 {
     public LocalAgentApi(AgentRuntime runtime) : this(() => runtime.Masters.Select(m => m.Session),
-        AgentRuntime.AgentVersion)
+        AgentRuntime.AgentVersion, runtime.Tests)
     {
     }
+
+    /// <summary>The agent's test runs, so the stream endpoint can push their progress; null when there is none.</summary>
+    public TestRunRegistry? Tests => tests;
 
     public IReadOnlyList<MasterReport> GetMasters() =>
         sessions().Select(s => MasterReport.From(s, agentVersion)).ToList();
@@ -44,7 +51,8 @@ public sealed class LocalAgentApi(Func<IEnumerable<IMasterSession>> sessions, st
                     Math.Max(1, session.Configuration.TelemetryIntervalSeconds),
                     (int)TelemetryGate.KeepAliveInterval.TotalSeconds)));
             default:
-                return new MasterCommandHandler(session, agentVersion).HandleAsync(method, payloadJson, ct);
+                return new MasterCommandHandler(session, agentVersion, tests: tests)
+                    .HandleAsync(method, payloadJson, ct);
         }
     }
 }
