@@ -118,13 +118,20 @@ public sealed class DeviceSnapshotCache(string directory)
 ///     <see cref="RunRecord" />), devices/ (the device descriptions used) and, once over, junit.xml. Append-only: a run
 ///     that is over is never written again, and its files are read-only.
 /// </summary>
-public sealed class RunStore(string directory, TimeProvider? time = null)
+public sealed class RunStore(string directory, TimeProvider? time = null, string? uploadsDirectory = null)
 {
     private static readonly Regex RunIdPattern = new(@"^\d{8}T\d{6}Z-[0-9a-f]{6}$", RegexOptions.Compiled);
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly Lock _gate = new();
 
     public string Directory { get; } = directory;
+
+    /// <summary>
+    ///     Upload marks: &lt;data&gt;/uploads/&lt;run id&gt;.json (<c>{ uploadedAt }</c>), beside results/ so a run that is
+    ///     over is never touched. Default: the folder "uploads" next to <see cref="Directory" />.
+    /// </summary>
+    public string UploadsDirectory { get; } =
+        uploadsDirectory ?? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(directory)) ?? directory, "uploads");
 
     /// <summary>"20261208T210512Z-3f9a1c": UTC time and 6 random hex digits, so runs sort by time.</summary>
     public string NewRunId() =>
@@ -200,6 +207,42 @@ public sealed class RunStore(string directory, TimeProvider? time = null)
         IsRunId(runId) && File.Exists(Path.Combine(FolderOf(runId), "plan.yaml"))
             ? File.ReadAllText(Path.Combine(FolderOf(runId), "plan.yaml"))
             : null;
+
+    /// <summary>When a consumer (the Portal) confirmed it has stored the run; null when not yet.</summary>
+    public DateTimeOffset? UploadedAt(string runId)
+    {
+        if (!IsRunId(runId)) return null;
+        var path = Path.Combine(UploadsDirectory, runId + ".json");
+        if (!File.Exists(path)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<UploadMark>(File.ReadAllText(path), PlanJson.Options)?.UploadedAt;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     Marks a run that is over as uploaded (stored by the Portal). The first mark stays; the run's own files are
+    ///     not changed. Returns the time of the mark.
+    /// </summary>
+    public DateTimeOffset MarkUploaded(string runId)
+    {
+        lock (_gate)
+        {
+            if (Get(runId) is not { } run) throw new ArgumentException($"Unknown run '{runId}'.");
+            if (!RunRecord.IsFinal(run.Status)) throw new InvalidOperationException($"Run {runId} is not over yet.");
+            if (UploadedAt(runId) is { } earlier) return earlier;
+            var now = _time.GetUtcNow();
+            PlanJson.WriteAtomic(Path.Combine(UploadsDirectory, runId + ".json"),
+                JsonSerializer.Serialize(new UploadMark(now), PlanJson.Options));
+            return now;
+        }
+    }
+
+    private sealed record UploadMark(DateTimeOffset UploadedAt);
 
     /// <summary>All runs on disk, newest first.</summary>
     public IReadOnlyList<RunRecord> All()

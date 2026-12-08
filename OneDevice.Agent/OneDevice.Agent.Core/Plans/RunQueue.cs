@@ -211,16 +211,24 @@ public sealed class RunQueue : IAsyncDisposable
         return run != null ? Clone(run) : Store.Get(runId);
     }
 
-    /// <summary>Runs newest first, optionally of one plan (id or name) or one status.</summary>
-    public IReadOnlyList<RunListItem> List(int limit = 50, string? plan = null, RunStatus? status = null)
+    /// <summary>
+    ///     Runs newest first, optionally of one plan (id or name) or one status. <paramref name="uploaded" />: false =
+    ///     only runs that are over and not marked uploaded yet (what the Portal still has to pick up), true = only
+    ///     uploaded runs.
+    /// </summary>
+    public IReadOnlyList<RunListItem> List(int limit = 50, string? plan = null, RunStatus? status = null,
+        bool? uploaded = null)
     {
         var planId = plan != null ? TestPlan.Slug(plan) : null;
         return Store.All()
             .Select(r => Get(r.RunId) ?? r)
             .Where(r => planId == null || r.PlanId == planId)
             .Where(r => status == null || r.Status == status)
+            .Select(r => (Run: r, UploadedAt: Store.UploadedAt(r.RunId)))
+            .Where(x => uploaded == null ||
+                        (uploaded.Value ? x.UploadedAt != null : x.UploadedAt == null && RunRecord.IsFinal(x.Run.Status)))
             .Take(Math.Clamp(limit, 1, 500))
-            .Select(RunListItem.From)
+            .Select(x => RunListItem.From(x.Run, x.UploadedAt))
             .ToList();
     }
 

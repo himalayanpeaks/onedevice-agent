@@ -100,9 +100,10 @@ agent keeps the newest per protocol/vendor/device in `<data>/devices/`, so later
 | `deletePlan` | `{ id }` | `{ deleted }` (runs keep their own copy) |
 | `previewRun` | `{ planId \| yaml, devices? }` | `{ planId, plan, label, estimatedSeconds, canStart, ports: [{ masterId, master, port, sensor?, tests: [{ id, name, writes }], estimatedSeconds, problem?, busy?, needsDevice? }] }`; runs nothing |
 | `startRun` | `{ planId \| yaml, devices?, startedBy?: { kind, name? } }` | `{ runId, status: "queued", estimatedSeconds }`; a `yaml` runs as given without being saved |
-| `listRuns` | `{ limit?, plan?, status? }` | `{ runs: [{ runId, plan, label, startedBy, status, queuedAt, startedAt, finishedAt, masters, summary }] }`, newest first |
-| `getRun` | `{ runId }` | the run (`run.json` below) plus `planYaml` (the plan text it used); while running also `currentMasterId`, `currentPort`, `currentTestId` |
+| `listRuns` | `{ limit?, plan?, status?, uploaded? }` | `{ runs: [{ runId, plan, label, startedBy, status, queuedAt, startedAt, finishedAt, masters, summary, uploadedAt? }] }`, newest first; `uploaded: false` = only runs that are over and not marked uploaded (since 0.16.0) |
+| `getRun` | `{ runId }` | the run (`run.json` below) plus `planYaml` (the plan text it used) and `uploadedAt` once marked; while running also `currentMasterId`, `currentPort`, `currentTestId` |
 | `cancelRun` | `{ runId }` | `{ cancelled }`: ports not started are cancelled; the running case writes back what it wrote |
+| `markUploaded` | `{ runIds }` | `{ marked, unknown, notOver }`: the caller has stored these runs (since 0.16.0). Only runs that are over are marked; the first mark stays, marking again is harmless |
 
 - `startedBy.kind`: `user`, `cli`, `api`, `schedule` or `ci`; missing = `{ kind: "api" }`. The Portal sends the user.
 - Estimates: per case the median of earlier runs on the same vendor/device, otherwise 15 s (read-only case) or 60 s
@@ -122,6 +123,7 @@ results\<run id>\                run id = UTC start + 6 hex digits, e.g. 2026120
   run.json                       the run (below), rewritten while running, final once over
   junit.xml                      written at the end: one <testsuite> per port in one <testsuites>
   devices\*.json                 the device descriptions the run used
+uploads\<run id>.json            { uploadedAt }: the run was stored by the Portal (markUploaded, since 0.16.0)
 ```
 `run.json`: `{ schemaVersion: 1, runId, plan, planId, label, startedBy: { kind, name }, status, queuedAt, startedAt,
 finishedAt, note, agent: { id, version, machine }, testPackages: { "OneDevice.Master.IoLink.Testing": "3.7.0", ... },
@@ -130,7 +132,12 @@ protocol }, ports: [{ port, status, error, testIds, estimatedSeconds, startedAt,
 vendorName, deviceId, productName, serialNumber, firmwareRevision, hardwareRevision, descriptor: { source, version } },
 result: TestRunResult }] }] }`. All times UTC. Per test case: verdict, checks, `startedAt`/`finishedAt` (duration).
 Append-only: once a run is over its files are written for the last time and made read-only; the agent refuses to change
-them.
+them. The upload mark is a separate file in `uploads\`, so marking never touches a run.
+
+**Pick-up by the Portal (local mode, since 0.16.0).** The Portal calls `listRuns { uploaded: false }`, stores each run
+(`getRun`) in its database and then calls `markUploaded`. Its database key (agent id + run id) keeps a run from being
+stored twice, so a Portal that stops between storing and marking just marks it on its next pass. Upload through IoT
+Hub comes later and will use the same marks.
 
 **Port locks.** While a run (plan or `runTest`) tests a port, other test runs and writes on it are refused (409 above);
 reads work. A plan run holds a port only while it tests that port; it waits up to 30 s for writes going on.
@@ -142,7 +149,7 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 | `GET /api/local/masters` | array of reports (same JSON as the twin's `oneDevice` property) |
 | `GET /api/local/masters/{id}` | one report, 404 when unknown |
 | `POST /api/local/masters/{id}/methods/{method}` | any direct method above, same request and response; `startProcessData`/`stopProcessData` only answer `streaming: true` |
-| `POST /api/local/agent/methods/{method}` | the agent-level methods (`savePlan` … `cancelRun`), same request and response (since 0.15.0) |
+| `POST /api/local/agent/methods/{method}` | the agent-level methods (`savePlan` … `cancelRun`, `markUploaded`), same request and response (since 0.15.0) |
 | `GET /api/local/masters/{id}/stream` | server-sent events: `data: {processData, portEvent or testProgress message}`, always on; ends when the master restarts (reconnect) |
 
 ## Registration with the Portal (HTTP, `Cloud:PortalUrl`, https only except localhost)
@@ -157,7 +164,8 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 
 ## Open issues
 - Plan runs send no progress telemetry or stream messages yet; callers poll `getRun`.
-- Results stay on the agent's PC (upload to the cloud is step 2); schedules and e-mail are step 3.
+- Results go to the Portal's database only in local mode (the Portal picks them up over /api/local); upload through IoT
+  Hub comes with the Azure deployment. Schedules and e-mail are step 3.
 - Master type `JsonIntegration` (any IO-Link JSON Integration REST master) always uses the default profile (`/iolink/v2`, no authentication); there is no profile choice yet, so masters that serve only `/iolink/v1` or need authentication are found but not supported.
 - A `JsonIntegration` master gets a UID (and can be registered through the Portal) only when it answers EtherNet/IP ListIdentity or reports a 4-digit hex `productId`; the spec's `productId` is free text, so many masters need a connection string instead.
 - The local API has no user accounts: anyone on the PC who knows the key can read and write sensors.

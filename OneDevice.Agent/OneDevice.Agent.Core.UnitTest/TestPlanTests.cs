@@ -499,6 +499,63 @@ public class TestPlanTests
         Assert.Equal("2", junit.Attribute("failures")!.Value);
     }
 
+    [Fact]
+    public async Task MarkUploaded_marks_only_runs_that_are_over_and_never_touches_their_files()
+    {
+        var gate = new Gate();
+        await using var bench = new Bench([Master(BenchId, "Bench", 0)], [new RecordingTest("T1", new Log(), gate)]);
+        var first = Start(bench, Plan);
+        await Task.Delay(50);
+
+        // still running: not offered for pick-up, and not marked
+        var pending = await bench.Commands.HandleAsync("listRuns", """{"uploaded":false}""", default);
+        Assert.DoesNotContain(first.RunId, pending.Json);
+        var early = await bench.Commands.HandleAsync("markUploaded",
+            $$"""{"runIds":["{{first.RunId}}","20990101T000000Z-abcdef"]}""", default);
+        var answer = JsonDocument.Parse(early.Json).RootElement;
+        Assert.Equal(first.RunId, answer.GetProperty("notOver")[0].GetString());
+        Assert.Equal("20990101T000000Z-abcdef", answer.GetProperty("unknown")[0].GetString());
+        Assert.Equal(0, answer.GetProperty("marked").GetArrayLength());
+
+        gate.Open();
+        await bench.Queue.WhenIdleAsync(TimeSpan.FromSeconds(10));
+        var folder = Path.Combine(bench.Results, first.RunId);
+        var before = Directory.GetFiles(folder, "*", SearchOption.AllDirectories)
+            .ToDictionary(f => f, f => (File.ReadAllBytes(f), File.GetLastWriteTimeUtc(f)));
+        Assert.Contains(first.RunId, (await bench.Commands.HandleAsync("listRuns", """{"uploaded":false}""", default)).Json);
+
+        var marked = await bench.Commands.HandleAsync("markUploaded", $$"""{"runIds":["{{first.RunId}}"]}""", default);
+        Assert.Equal(200, marked.Status);
+        Assert.Equal(first.RunId, JsonDocument.Parse(marked.Json).RootElement.GetProperty("marked")[0].GetString());
+        var at = bench.Queue.Store.UploadedAt(first.RunId);
+        Assert.NotNull(at);
+        Assert.Equal(at, bench.Queue.Store.MarkUploaded(first.RunId)); // the first mark stays
+
+        // the run's own files are exactly as before; the mark lives in uploads/
+        var after = Directory.GetFiles(folder, "*", SearchOption.AllDirectories);
+        Assert.Equal(before.Keys.Order(), after.Order());
+        foreach (var file in after)
+        {
+            Assert.Equal(before[file].Item1, File.ReadAllBytes(file));
+            Assert.Equal(before[file].Item2, File.GetLastWriteTimeUtc(file));
+        }
+
+        Assert.True(File.Exists(Path.Combine(bench.Uploads, first.RunId + ".json")));
+
+        var second = Start(bench, Plan);
+        await bench.Queue.WhenIdleAsync(TimeSpan.FromSeconds(10));
+        var notUploaded = JsonDocument.Parse((await bench.Commands.HandleAsync("listRuns", """{"uploaded":false}""", default)).Json)
+            .RootElement.GetProperty("runs");
+        Assert.Equal([second.RunId], notUploaded.EnumerateArray().Select(r => r.GetProperty("runId").GetString()));
+        var uploaded = JsonDocument.Parse((await bench.Commands.HandleAsync("listRuns", """{"uploaded":true}""", default)).Json)
+            .RootElement.GetProperty("runs");
+        Assert.Equal(first.RunId, uploaded[0].GetProperty("runId").GetString());
+        Assert.True(uploaded[0].TryGetProperty("uploadedAt", out _));
+        Assert.Contains("\"uploadedAt\"", (await bench.Commands.HandleAsync("getRun", $$"""{"runId":"{{first.RunId}}"}""", default)).Json);
+        Assert.DoesNotContain("\"uploadedAt\"", (await bench.Commands.HandleAsync("getRun", $$"""{"runId":"{{second.RunId}}"}""", default)).Json);
+        Assert.Equal(400, (await bench.Commands.HandleAsync("markUploaded", "{}", default)).Status);
+    }
+
     // ---- commands ----
 
     [Fact]
@@ -568,6 +625,7 @@ public class TestPlanTests
         public PlanCommandHandler Commands { get; }
         public string Results => Path.Combine(_dir, "results");
         public string DevicesDir => Path.Combine(_dir, "devices");
+        public string Uploads => Path.Combine(_dir, "uploads");
 
         public async ValueTask DisposeAsync()
         {
