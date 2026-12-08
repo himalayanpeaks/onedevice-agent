@@ -16,8 +16,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="OneDevice.Master.IoLink" Version="3.4.1" />
-    <PackageReference Include="OneDevice.Master.CanOpen" Version="3.4.1" />
+    <PackageReference Include="OneDevice.Master.IoLink" Version="3.6.0" />
+    <PackageReference Include="OneDevice.Master.CanOpen" Version="3.6.0" />
     <!-- Device test cases (IO-Link Test Specification, CiA 301). -->
     <PackageReference Include="OneDevice.Master.IoLink.Testing" Version="3.6.0" />
     <PackageReference Include="OneDevice.Master.CanOpen.Testing" Version="3.6.0" />
