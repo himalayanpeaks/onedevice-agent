@@ -69,7 +69,7 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 
 ## Dependencies
 - NuGet: OneDevice.Master.IoLink 3.6.0, OneDevice.Master.CanOpen 3.6.0 (bring Module, Framework, DeviceDescriptor transitively).
-- NuGet: OneDevice.Master.IoLink.Testing 3.6.0, OneDevice.Master.CanOpen.Testing 3.6.0 (the device test cases).
+- NuGet: OneDevice.Master.IoLink.Testing 3.6.0, OneDevice.Master.CanOpen.Testing 3.6.0 (the device test cases; 3.6.0 reports a case's checks in order, before its result, so `testProgress` messages keep their order).
 
 ## Open issues
 - Master type `JsonIntegration` (any IO-Link JSON Integration REST master) always uses the default profile (`/iolink/v2`, no authentication); there is no profile choice yet, so masters that serve only `/iolink/v1` or need authentication are found but not supported.
