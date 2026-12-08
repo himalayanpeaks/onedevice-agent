@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Discovery;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Agent.Core.Plans;
 using OneDevice.Agent.Core.Testing;
 
 namespace OneDevice.Agent.Core.Runtime;
@@ -47,10 +48,15 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
     ///     The agent's test runs. The runtime forwards the progress of this master's runs to the cloud; without one the
     ///     direct methods listTests / runTest answer 501.
     /// </param>
+    /// <param name="locks">The agent's port locks: writes on a held port are refused, the report shows it.</param>
+    /// <param name="plans">The agent's plan and run commands, answered on this master too.</param>
     public MasterRuntime(IMasterSession session, ICloudConnector cloud, string agentVersion, ILogger logger,
         TimeProvider? time = null, ISerialPortScanner? scanner = null, INetworkMasterScanner? networkScanner = null,
-        ICanAdapterScanner? canScanner = null, TestRunRegistry? tests = null)
+        ICanAdapterScanner? canScanner = null, TestRunRegistry? tests = null, PortLocks? locks = null,
+        PlanCommandHandler? plans = null)
     {
+        _locks = locks;
+        _plans = plans;
         _scanner = scanner;
         _canScanner = canScanner;
         _networkScanner = networkScanner;
@@ -67,6 +73,17 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         Cloud.StateChanged += OnCloudStateChanged;
         Tests = tests;
         if (Tests != null) Tests.Progress += OnTestProgress;
+        if (_locks != null) _locks.Changed += OnPortLockChanged;
+    }
+
+    private readonly PortLocks? _locks;
+    private readonly PlanCommandHandler? _plans;
+
+    // A port was taken or released: the twin shows "busy".
+    private void OnPortLockChanged(object? sender, string masterId)
+    {
+        if (masterId != Session.Configuration.Id.ToString()) return;
+        OnSessionStateChanged(sender, EventArgs.Empty);
     }
 
     private CloudConnectionState _lastCloudState = CloudConnectionState.Disconnected;
@@ -182,6 +199,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
         Session.Events.Added -= OnPortEvent;
         Session.StateChanged -= OnSessionStateChanged;
         if (Tests != null) Tests.Progress -= OnTestProgress;
+        if (_locks != null) _locks.Changed -= OnPortLockChanged;
         Telemetry.Dispose();
         await Session.DisposeAsync().ConfigureAwait(false);
         await Cloud.DisposeAsync().ConfigureAwait(false);
@@ -191,7 +209,8 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
 
     private async Task RunAsync(CancellationToken ct)
     {
-        var commands = new MasterCommandHandler(Session, _agentVersion, () => ReportAsync(ct), this, Tests);
+        var commands = new MasterCommandHandler(Session, _agentVersion, () => ReportAsync(ct), this, Tests, _locks,
+            _plans);
         var cloudConnected = false;
         while (!ct.IsCancellationRequested)
         {
@@ -442,7 +461,7 @@ public sealed class MasterRuntime : IAsyncDisposable, IProcessDataStreaming
             await _reportGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                var report = MasterReport.From(Session, _agentVersion);
+                var report = MasterReport.From(Session, _agentVersion, _locks);
                 var json = JsonSerializer.Serialize(report, CloudJson.Options);
                 if (onlyIfChanged && json == _lastReport) return;
                 if (Cloud.State != CloudConnectionState.Connected)

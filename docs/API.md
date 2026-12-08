@@ -17,6 +17,7 @@ For the Portal (website) and anything else that talks to the agent. Source of tr
 - `ports.portN`: probe state, sensor identity (vendorId, deviceId, names, serial, revisions, tag), `mode`, `status`.
   `mode`: operate, preoperate, digitalInput, digitalOutput, deactivated. `status`: operate, preoperate, noDevice, portDiag, deactivated, digitalInput, digitalOutput, null.
   CANopen adds `canOpen`: nmtState, vendorId, productCode, revisionNumber, serialNumber, deviceType, `tpdoMapping` [{ tpdo, index, subindex, bitLength, bitOffset }].
+  `busy` (since 0.15.0, always written, null when free): `{ kind: run|test, runId, by, plan, until }` while a test run holds the port (see "Port locks").
 
 ## Direct methods (cloud-to-device)
 | Method | Request | Response |
@@ -35,7 +36,9 @@ For the Portal (website) and anything else that talks to the agent. Source of tr
 | `runTest` | `{ port, testIds?, device }` | `{ runId, testIds }` at once; runs in the background, one run per port |
 | `getTestRun` | `{ runId }` | `{ runId, masterId, port, testIds, status, startedAt, finishedAt?, currentTestId?, result }`, kept for 1 h |
 | `cancelTest` | `{ runId }` | `{ cancelled }`; the run stops, written parameters are still restored |
+| `savePlan` … `cancelRun` | see "Test plans and runs" | agent-level: answered on **any** of the agent's masters |
 IO-Link errors: `isduError` (e.g. 0x8030). CANopen errors: `isduError` 0 and SDO `abortCode`.
+`writeParameter`, `setDataStorage`, `setPortMode`, `sendNmt` and `runTest` answer **409** `{ error: "port 2 is busy with run … until about 21:14 UTC" }` while a test run holds the port (since 0.15.0); reads never.
 
 ### Device tests (`listTests`, `runTest`, `getTestRun`, `cancelTest`)
 The test cases of the IO-Link Test Specification 10.032 V1.1.4 and of CiA 301, run by the agent on the PC the master is
@@ -61,6 +64,77 @@ runner all run the same cases.
 - A case that writes parameters stores each one first and writes it back at the end, also when the run was cancelled;
   index 0 is never written.
 
+## Test plans and runs (since 0.15.0)
+A test plan says which test cases run on which ports of which masters. The agent stores it, checks it against its
+masters, and runs it from its own queue: no chat or Portal needs to stay open. Per master one port after another (a
+second run on the same master waits behind the first), several masters in parallel. Each port runs the same
+`OneDevice.Master.*.Testing` cases as `runTest`, through `TestRunner`; the restore rules are unchanged.
+
+**Plan (YAML)**
+```yaml
+name: Comtrol all sensors        # required; the plan's id is its slug: comtrol-all-sensors
+label: FW 1.4.2                  # optional (firmware version, batch, ...), copied into every run
+targets:                         # at least one
+  - master: Comtrol              # the agent's master id (GUID) or name (case-insensitive, unique)
+    ports: all                   # all = every port with a sensor when the run starts; or [1, 2, 4]
+                                 #   (IO-Link ports from 1 as on the setup page; CANopen node-IDs)
+    tests: all                   # all = every case without a userAction that fits the sensor; or [SDCI_TC_0149, ...]
+```
+Checked on `savePlan`, `previewRun` and `startRun`; every problem is reported at once as 400
+`{ error, errors: [{ path: "targets[0].ports[1]", message, line? }] }`: YAML syntax (with line), unknown keys (with a
+"did you mean"), missing or empty values, unknown or ambiguous masters (lists the known ones), ports out of range or not
+set up as sensor ports, the same port twice, unknown test ids or ids of the other protocol, cases with a `userAction`
+(`SDCI_TC_0318` needs a person at the sensor and never runs from a plan). `previewRun`/`startRun` also check what is
+plugged in now: a port without a sensor, a sensor without a device description, or a sensor that changed; `startRun`
+then runs nothing.
+
+**Device descriptions.** As with `runTest`, the caller sends the snapshots (`DeviceModel`) with `previewRun`/`startRun`
+in `devices: [{ device, descriptorVersion? }]` (`descriptorVersion` = the IODD/EDS version, recorded per sensor). The
+agent keeps the newest per protocol/vendor/device in `<data>/devices/`, so later runs need no Portal.
+
+| Method | Request | Response |
+|---|---|---|
+| `savePlan` | `{ yaml }` | `{ plan: { id, name, label, targets, savedAt }, yaml }`; the same name replaces the plan |
+| `listPlans` | none | `{ plans }` |
+| `getPlan` | `{ id }` (id or name) | `{ plan, yaml }`, 404 when unknown |
+| `deletePlan` | `{ id }` | `{ deleted }` (runs keep their own copy) |
+| `previewRun` | `{ planId \| yaml, devices? }` | `{ planId, plan, label, estimatedSeconds, canStart, ports: [{ masterId, master, port, sensor?, tests: [{ id, name, writes }], estimatedSeconds, problem?, busy?, needsDevice? }] }`; runs nothing |
+| `startRun` | `{ planId \| yaml, devices?, startedBy?: { kind, name? } }` | `{ runId, status: "queued", estimatedSeconds }`; a `yaml` runs as given without being saved |
+| `listRuns` | `{ limit?, plan?, status? }` | `{ runs: [{ runId, plan, label, startedBy, status, queuedAt, startedAt, finishedAt, masters, summary }] }`, newest first |
+| `getRun` | `{ runId }` | the run (`run.json` below) plus `planYaml` (the plan text it used); while running also `currentMasterId`, `currentPort`, `currentTestId` |
+| `cancelRun` | `{ runId }` | `{ cancelled }`: ports not started are cancelled; the running case writes back what it wrote |
+
+- `startedBy.kind`: `user`, `cli`, `api`, `schedule` or `ci`; missing = `{ kind: "api" }`. The Portal sends the user.
+- Estimates: per case the median of earlier runs on the same vendor/device, otherwise 15 s (read-only case) or 60 s
+  (case that writes). Masters run in parallel, so the run's estimate is the longest master's.
+- Run status: `queued`, `running`, `finished`, `cancelled`, `aborted`. Port status: `queued`, `running`, `finished`,
+  `cancelled`, `aborted`, `error` (master offline, sensor gone or changed, port busy; see `error`).
+- After an agent restart a run that was queued or running is marked `aborted` (note says why), never resumed. When the
+  agent stops normally, the running cases are cancelled first, so they write back what they wrote.
+
+**Files** (data folder `Agent:DataPath`, default the folder of agent.json = `C:\ProgramData\OneDevice\Agent`):
+```
+agent.json                       gains "agentId" (created at the first start)
+plans\<plan id>.yaml             the plan text as saved
+devices\<protocol>-<vendor>-<device>.json   cached device descriptions
+results\<run id>\                run id = UTC start + 6 hex digits, e.g. 20261208T210512Z-3f9a1c
+  plan.yaml                      the exact plan text the run used
+  run.json                       the run (below), rewritten while running, final once over
+  junit.xml                      written at the end: one <testsuite> per port in one <testsuites>
+  devices\*.json                 the device descriptions the run used
+```
+`run.json`: `{ schemaVersion: 1, runId, plan, planId, label, startedBy: { kind, name }, status, queuedAt, startedAt,
+finishedAt, note, agent: { id, version, machine }, testPackages: { "OneDevice.Master.IoLink.Testing": "3.7.0", ... },
+estimatedSeconds, summary: { ports, passed, failed, skipped, portErrors }, targets: [{ master: { id, name, type,
+protocol }, ports: [{ port, status, error, testIds, estimatedSeconds, startedAt, finishedAt, sensor: { vendorId,
+vendorName, deviceId, productName, serialNumber, firmwareRevision, hardwareRevision, descriptor: { source, version } },
+result: TestRunResult }] }] }`. All times UTC. Per test case: verdict, checks, `startedAt`/`finishedAt` (duration).
+Append-only: once a run is over its files are written for the last time and made read-only; the agent refuses to change
+them.
+
+**Port locks.** While a run (plan or `runTest`) tests a port, other test runs and writes on it are refused (409 above);
+reads work. A plan run holds a port only while it tests that port; it waits up to 30 s for writes going on.
+
 ## Local API (HTTP on the agent's localhost address, no cloud)
 Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, every request needs the header `X-OneDevice-Key`. POST bodies must be `application/json` (blocks cross-site requests from browsers). Master id = the agent's master GUID (`masterId`).
 | Endpoint | Answer |
@@ -68,6 +142,7 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 | `GET /api/local/masters` | array of reports (same JSON as the twin's `oneDevice` property) |
 | `GET /api/local/masters/{id}` | one report, 404 when unknown |
 | `POST /api/local/masters/{id}/methods/{method}` | any direct method above, same request and response; `startProcessData`/`stopProcessData` only answer `streaming: true` |
+| `POST /api/local/agent/methods/{method}` | the agent-level methods (`savePlan` … `cancelRun`), same request and response (since 0.15.0) |
 | `GET /api/local/masters/{id}/stream` | server-sent events: `data: {processData, portEvent or testProgress message}`, always on; ends when the master restarts (reconnect) |
 
 ## Registration with the Portal (HTTP, `Cloud:PortalUrl`, https only except localhost)
@@ -78,8 +153,11 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 ## Dependencies
 - NuGet: OneDevice.Master.IoLink 3.7.0, OneDevice.Master.CanOpen 3.7.0 (bring Module, Framework, DeviceDescriptor transitively).
 - NuGet: OneDevice.Master.IoLink.Testing 3.7.0, OneDevice.Master.CanOpen.Testing 3.7.0 (all device test cases; checks are reported in order, before the case's result, so `testProgress` messages keep their order).
+- NuGet: YamlDotNet 18.1.1 (test plans).
 
 ## Open issues
+- Plan runs send no progress telemetry or stream messages yet; callers poll `getRun`.
+- Results stay on the agent's PC (upload to the cloud is step 2); schedules and e-mail are step 3.
 - Master type `JsonIntegration` (any IO-Link JSON Integration REST master) always uses the default profile (`/iolink/v2`, no authentication); there is no profile choice yet, so masters that serve only `/iolink/v1` or need authentication are found but not supported.
 - A `JsonIntegration` master gets a UID (and can be registered through the Portal) only when it answers EtherNet/IP ListIdentity or reports a 4-digit hex `productId`; the spec's `productId` is free text, so many masters need a connection string instead.
 - The local API has no user accounts: anyone on the PC who knows the key can read and write sensors.

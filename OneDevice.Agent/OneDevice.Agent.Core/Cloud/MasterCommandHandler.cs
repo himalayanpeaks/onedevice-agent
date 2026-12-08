@@ -1,5 +1,6 @@
 ﻿using System.Text.Json;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Agent.Core.Plans;
 using OneDevice.Agent.Core.Testing;
 using OneDevice.Master.CanOpen.Products;
 using OneDevice.Master.Testing;
@@ -40,13 +41,19 @@ namespace OneDevice.Agent.Core.Cloud;
 ///     </list>
 ///     CANopen masters: "port" is the node-ID, readParameter / writeParameter are SDO transfers (errors in abortCode),
 ///     setPortMode operate / preoperate / deactivated sends NMT start / enter pre-operational / stop.
+///     While a test run holds a port (<see cref="PortLocks" />), writeParameter, setDataStorage, setPortMode, sendNmt
+///     and runTest on that port answer 409 "port N is busy with … until about …"; reads always work.
+///     The agent's plan and run methods (savePlan, startRun, getRun, ...) answer on every master:
+///     <see cref="PlanCommandHandler" />.
 /// </summary>
 public sealed class MasterCommandHandler(
     IMasterSession session,
     string agentVersion,
     Func<Task>? afterRescan = null,
     IProcessDataStreaming? streaming = null,
-    TestRunRegistry? tests = null)
+    TestRunRegistry? tests = null,
+    PortLocks? locks = null,
+    PlanCommandHandler? plans = null)
     : ICloudCommandHandler
 {
     public async Task<CommandResponse> HandleAsync(string method, string payloadJson, CancellationToken ct)
@@ -76,6 +83,8 @@ public sealed class MasterCommandHandler(
                 }
 
                 if (data.Length == 0) return CommandResponse.Error(400, "data is required");
+                if (Busy(request.Port, out var write) is { } busy) return busy;
+                using var _ = write;
                 var result = await session.WriteAsync(request.Port, (ushort)request.Index, (byte)request.Subindex, data,
                     ct).ConfigureAwait(false);
                 return CommandResponse.Ok(ParameterResponse.From(result));
@@ -83,9 +92,9 @@ public sealed class MasterCommandHandler(
             case "rescan":
                 await session.ProbePortsAsync(ct).ConfigureAwait(false);
                 if (afterRescan != null) await afterRescan().ConfigureAwait(false);
-                return CommandResponse.Ok(MasterReport.From(session, agentVersion));
+                return CommandResponse.Ok(MasterReport.From(session, agentVersion, locks));
             case "getstate":
-                return CommandResponse.Ok(MasterReport.From(session, agentVersion));
+                return CommandResponse.Ok(MasterReport.From(session, agentVersion, locks));
             case "getevents":
             {
                 if (!TryParse<EventsRequest>(payloadJson, out var request, out var error)) return error!;
@@ -96,6 +105,8 @@ public sealed class MasterCommandHandler(
             case "setdatastorage":
             {
                 if (!TryParse<DataStorageRequest>(payloadJson, out var request, out var error)) return error!;
+                if (Busy(request!.Port, out var write) is { } busy) return busy;
+                using var _ = write;
                 var result = await session.SetDataStorageAsync(request!.Port, request.Enabled, ct).ConfigureAwait(false);
                 return CommandResponse.Ok(ParameterResponse.From(result));
             }
@@ -103,6 +114,8 @@ public sealed class MasterCommandHandler(
             {
                 if (!TryParse<PortModeRequest>(payloadJson, out var request, out var error)) return error!;
                 if (!Enum.IsDefined(request!.Mode)) return CommandResponse.Error(400, "Unknown mode");
+                if (Busy(request.Port, out var write) is { } busy) return busy;
+                using var _ = write;
                 var result = await session.SetPortModeAsync(request.Port, request.Mode, ct).ConfigureAwait(false);
                 return CommandResponse.Ok(ParameterResponse.From(result));
             }
@@ -112,6 +125,8 @@ public sealed class MasterCommandHandler(
                     return CommandResponse.Error(400, "sendNmt is only available on CANopen masters");
                 if (!TryParse<NmtRequest>(payloadJson, out var request, out var error)) return error!;
                 if (!Enum.IsDefined(request!.Command)) return CommandResponse.Error(400, "Unknown command");
+                if (Busy(request.Port, out var write) is { } busy) return busy;
+                using var _ = write;
                 var command = request.Command switch
                 {
                     NmtRequestCommand.Start => NmtCommand.Start,
@@ -175,8 +190,21 @@ public sealed class MasterCommandHandler(
                 return CommandResponse.Ok(new CancelTestResponse(tests.Cancel(request!.RunId)));
             }
             default:
-                return CommandResponse.Error(404, $"Unknown method '{method}'");
+                return plans != null && PlanCommandHandler.Handles(method)
+                    ? await plans.HandleAsync(method, payloadJson, ct).ConfigureAwait(false)
+                    : CommandResponse.Error(404, $"Unknown method '{method}'");
         }
+    }
+
+    /// <summary>409 when a test run holds the port; otherwise the write is counted until <paramref name="write" /> is disposed.</summary>
+    private CommandResponse? Busy(int port, out IDisposable? write)
+    {
+        write = null;
+        if (locks == null) return null;
+        write = locks.TryBeginWrite(session.Configuration.Id.ToString(), port, out var holder);
+        return write == null
+            ? CommandResponse.Error(409, PortLocks.BusyMessage(PortLocks.DisplayPort(session.Type.Protocol, port), holder!))
+            : null;
     }
 
     /// <summary>The protocol name the test cases use ("ioLink" or "canOpen").</summary>

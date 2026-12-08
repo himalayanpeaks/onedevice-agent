@@ -87,7 +87,8 @@ public sealed record MasterReport(
     ///     State of a master. Protocol "ioLink": ports 0.. of the master. Protocol "canOpen": the "ports" are CANopen
     ///     node-IDs ("port5" = node 5), each with <see cref="PortReport.CanOpen" />.
     /// </summary>
-    public static MasterReport From(IMasterSession session, string agentVersion) => new(
+    /// <param name="locks">The agent's port locks: a port held by a test run reports <see cref="PortReport.Busy" />.</param>
+    public static MasterReport From(IMasterSession session, string agentVersion, PortLocks? locks = null) => new(
         session.Configuration.Id.ToString(),
         session.Configuration.Name,
         session.Type.Key,
@@ -97,7 +98,11 @@ public sealed record MasterReport(
         agentVersion,
         // Twin property names may not contain '.', '$' or spaces: "port0", "port1", ...
         session.Ports.ToDictionary(p => $"port{p.Port}", p => PortReport.From(p, session.GetPortStatusInfo(p.Port),
-            session.GetPortMode(p.Port)) with { CanOpen = session.GetCanOpenInfo(p.Port) }),
+            session.GetPortMode(p.Port)) with
+        {
+            CanOpen = session.GetCanOpenInfo(p.Port),
+            Busy = locks?.Holder(session.Configuration.Id.ToString(), p.Port) is { } h ? PortBusy.From(h) : null
+        }),
         session.Type.Protocol);
 }
 
@@ -133,12 +138,25 @@ public sealed record PortReport(
     /// </summary>
     public CanOpenNodeInfo? CanOpen { get; init; }
 
+    /// <summary>
+    ///     A test run holds the port: writes and other test runs are refused until it is done; reads work. Null when
+    ///     the port is free. Always written (also null), so the patched twin drops it when the port is free again.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public PortBusy? Busy { get; init; }
+
     public static PortReport From(PortStatus p, PortStatusInfo? status = null, PortMode mode = PortMode.Operate) => new(
         p.Port, p.State, mode, status, p.Error,
         p.Sensor?.VendorId, p.Sensor?.DeviceId, p.Sensor?.IoLinkRevision, p.Sensor?.ProcessDataInBits,
         p.Sensor?.VendorName, p.Sensor?.ProductName, p.Sensor?.ProductId, p.Sensor?.ProductText,
         p.Sensor?.SerialNumber, p.Sensor?.HardwareRevision, p.Sensor?.FirmwareRevision,
         p.Sensor?.ApplicationSpecificTag);
+}
+
+/// <summary>Who holds a port: a plan run ("run") or a single test run ("test"), and the estimated end.</summary>
+public sealed record PortBusy(PortHolderKind Kind, string RunId, string? By, string? Plan, DateTimeOffset Until)
+{
+    public static PortBusy From(PortHolder h) => new(h.Kind, h.RunId, h.By, h.Plan, h.Until);
 }
 
 /// <summary>Request of the direct methods readParameter / writeParameter.</summary>

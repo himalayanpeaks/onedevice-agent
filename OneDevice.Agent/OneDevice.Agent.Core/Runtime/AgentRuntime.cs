@@ -6,13 +6,17 @@ using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Configuration;
 using OneDevice.Agent.Core.Discovery;
 using OneDevice.Agent.Core.Masters;
+using OneDevice.Agent.Core.Plans;
 using OneDevice.Agent.Core.Testing;
 
 namespace OneDevice.Agent.Core.Runtime;
 
 /// <summary>
-///     Runs all configured masters and applies changes made on the local setup page.
+///     Runs all configured masters and applies changes made on the local setup page, and the test plan run queue.
 /// </summary>
+/// <param name="dataPath">
+///     Data folder for plans, device descriptions and results (Agent:DataPath); default the folder of agent.json.
+/// </param>
 public sealed class AgentRuntime(
     ConfigurationStore store,
     ILoggerFactory loggerFactory,
@@ -21,7 +25,9 @@ public sealed class AgentRuntime(
     ISerialPortScanner? scanner = null,
     INetworkMasterScanner? networkScanner = null,
     Func<MasterTypeInfo, ICanOpenMasterHAL>? canOpenHalFactory = null,
-    ICanAdapterScanner? canScanner = null) : IAsyncDisposable
+    ICanAdapterScanner? canScanner = null,
+    string? dataPath = null,
+    TimeProvider? time = null) : IAsyncDisposable
 {
     private readonly Func<MasterTypeInfo, ICanOpenMasterHAL> _canOpenHalFactory =
         canOpenHalFactory ?? MasterCatalog.CreateCanOpenHal;
@@ -45,8 +51,29 @@ public sealed class AgentRuntime(
     /// <summary>Copy of the current configuration (secrets included: only for the local page).</summary>
     public AgentConfiguration Configuration => _config;
 
+    /// <summary>Ports held by test runs: writes and other runs on them are refused, reads work.</summary>
+    public PortLocks Locks => _testing.Locks;
+
     /// <summary>The device test runs of all masters (direct methods listTests, runTest, getTestRun, cancelTest).</summary>
-    public TestRunRegistry Tests { get; } = new(logger: loggerFactory.CreateLogger<TestRunRegistry>());
+    public TestRunRegistry Tests => _testing.Tests;
+
+    // created together: a single test run (runTest) holds its port in the same locks as plan runs
+    private readonly (PortLocks Locks, TestRunRegistry Tests) _testing = CreateTesting(time, loggerFactory);
+
+    private static (PortLocks, TestRunRegistry) CreateTesting(TimeProvider? time, ILoggerFactory loggerFactory)
+    {
+        var locks = new PortLocks(time);
+        return (locks, new TestRunRegistry(time, loggerFactory.CreateLogger<TestRunRegistry>(), locks));
+    }
+
+    /// <summary>Folder of plans, devices and results (default: the folder of agent.json).</summary>
+    public string DataPath { get; } = dataPath ?? System.IO.Path.GetDirectoryName(store.Path)!;
+
+    /// <summary>Plan and run commands (savePlan, startRun, ...); null until <see cref="StartAsync" />.</summary>
+    public PlanCommandHandler? Plans { get; private set; }
+
+    /// <summary>The run queue; null until <see cref="StartAsync" />.</summary>
+    public RunQueue? Runs => Plans?.Runs;
 
     public IReadOnlyList<MasterRuntime> Masters
     {
@@ -65,6 +92,19 @@ public sealed class AgentRuntime(
         try
         {
             _config = store.Load();
+            if (_config.AgentId == null)
+            {
+                _config.AgentId = Guid.NewGuid();
+                store.Save(_config);
+            }
+
+            var queue = new RunQueue(() => Masters.Select(m => m.Session),
+                new RunStore(System.IO.Path.Combine(DataPath, "results"), time),
+                new DeviceSnapshotCache(System.IO.Path.Combine(DataPath, "devices")), Locks,
+                new RunAgent(_config.AgentId.Value.ToString(), AgentVersion, Environment.MachineName), time,
+                loggerFactory.CreateLogger<RunQueue>());
+            queue.Start();
+            Plans = new PlanCommandHandler(new PlanStore(System.IO.Path.Combine(DataPath, "plans")), queue);
             // Registered before the USB identity was stored: take it from the DPS registration id.
             var filled = _config.Masters.Where(MasterPortResolver.BackfillFromRegistration).ToList();
             foreach (var master in filled)
@@ -200,6 +240,8 @@ public sealed class AgentRuntime(
 
     public async ValueTask DisposeAsync()
     {
+        // Runs first: their running cases restore what they wrote while the masters are still there.
+        if (Runs != null) await Runs.DisposeAsync().ConfigureAwait(false);
         List<MasterRuntime> all;
         lock (_runtimes)
         {
@@ -236,7 +278,7 @@ public sealed class AgentRuntime(
 
         var runtime = new MasterRuntime(session, _cloudFactory(master.Cloud), AgentVersion,
             loggerFactory.CreateLogger<MasterRuntime>(), scanner: scanner, networkScanner: networkScanner,
-            canScanner: canScanner, tests: Tests);
+            canScanner: canScanner, tests: Tests, locks: Locks, plans: Plans);
         runtime.Changed += (_, _) => RaiseChanged();
         lock (_runtimes) _runtimes[master.Id] = runtime;
         runtime.Start();

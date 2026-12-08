@@ -48,6 +48,8 @@ CANopen node-IDs, cloud id `can-<usb vid>-<usb pid>-<adapter serial>`).
 | Direct method | `cancelTest` | `{ runId }` → `{ cancelled }`: the run stops; a test case that had written parameters still writes them back |
 | Telemetry | property `messageType=testProgress` | `{ masterId, runId, port, testId, check, caseResult, done, status, result, schemaVersion }`: one message per finished check, one per finished test case, and a last one with the whole result |
 
+| Direct methods | `savePlan`, `listPlans`, `getPlan`, `deletePlan`, `previewRun`, `startRun`, `listRuns`, `getRun`, `cancelRun` | test plans and runs (below); answered on any of the agent's masters and on `/api/local/agent/methods/{method}` |
+
 Ports are 0-based in the protocol and shown 1-based on the setup page. ISDU errors are reported as e.g.
 `0x8030` "Parameter value out of range".
 
@@ -68,6 +70,26 @@ Ports are 0-based in the protocol and shown 1-based on the setup page. ISDU erro
   stopped (NMT stop). Data Storage and digital I/O do not exist on CANopen.
 - **Events** (`getEvents`, `portEvent`): EMCY messages as kind `emergency` (code = EMCY error code, sensorStatus =
   error register 0x1001); heartbeat lost / boot-up as `communicationLost` / `communicationStarted`.
+
+### Test plans and runs
+
+A test plan (YAML) names masters, ports and test cases:
+
+```yaml
+name: Comtrol all sensors
+label: FW 1.4.2          # optional
+targets:
+  - master: Comtrol      # master name or id
+    ports: all           # or [1, 2]: ports from 1 as on the setup page; CANopen node-IDs
+    tests: all           # or [SDCI_TC_0149, SDCI_TC_0152]
+```
+
+The agent checks the plan (unknown masters, ports or test ids are reported before anything runs), and runs it from its
+own queue: the website or chat that started it may be closed. One port after another per master, masters in
+parallel. While a port is tested, writes and other tests on it are refused ("port 2 is busy with run … until about
+21:14 UTC"); reads work. Results are kept in `%ProgramData%\OneDevice\Agent\results\<run id>\` (`plan.yaml`,
+`run.json`, `junit.xml`); plans in `...\plans`. A run that was going on when the agent restarted is marked aborted, not
+resumed. Details: [docs/API.md](docs/API.md).
 
 ## Cloud authentication
 
@@ -97,5 +119,6 @@ dotnet test OneDevice.Agent/OneDevice.Agent.slnx
 dotnet run --project OneDevice.Agent/OneDevice.Agent.Service   # console mode, page on localhost:5080
 ```
 
-Set `Agent__ConfigPath` to use a different configuration file. Built on the NuGet packages
+Set `Agent__ConfigPath` to use a different configuration file, `Agent__DataPath` for another folder for plans and
+results. Built on the NuGet packages
 `OneDevice.Master.IoLink` (TMG HAL) and `DeviceDescriptor.*`.
