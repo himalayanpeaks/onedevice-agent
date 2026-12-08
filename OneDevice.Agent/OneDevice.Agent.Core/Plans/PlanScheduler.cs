@@ -111,10 +111,13 @@ public sealed class PlanScheduler : IAsyncDisposable
         DateTimeOffset lastCheck;
         lock (_gate) lastCheck = _state.LastCheckedAt ?? now; // the very first start: nothing was missed
         var outcomes = new List<(string, ScheduleSlot)>();
+        var plans = _plans.Plans();
+        var scheduled = false;
 
-        foreach (var (plan, savedAt) in _plans.Plans())
+        foreach (var (plan, savedAt) in plans)
         {
             if (plan.Schedule is not { } schedule) continue;
+            scheduled = true;
             var zone = schedule.Zone(_local);
             var since = savedAt > lastCheck ? savedAt : lastCheck;
             var slots = ScheduleClock.SlotsBetween(schedule, since, now, zone);
@@ -144,9 +147,11 @@ public sealed class PlanScheduler : IAsyncDisposable
             _state.LastCheckedAt = now;
             foreach (var (id, slot) in outcomes) _state.Plans[id] = slot;
             // plans deleted since: forget their last slot
-            var ids = _plans.Plans().Select(p => p.Plan.Id).ToHashSet(StringComparer.Ordinal);
-            foreach (var gone in _state.Plans.Keys.Where(k => !ids.Contains(k)).ToList()) _state.Plans.Remove(gone);
-            Save();
+            var ids = plans.Select(p => p.Plan.Id).ToHashSet(StringComparer.Ordinal);
+            var gone = _state.Plans.Keys.Where(k => !ids.Contains(k)).ToList();
+            foreach (var id in gone) _state.Plans.Remove(id);
+            // without scheduled plans there is nothing to remember (a plan scheduled later counts from its saved time)
+            if (scheduled || outcomes.Count > 0 || gone.Count > 0) Save();
         }
 
         return outcomes;
