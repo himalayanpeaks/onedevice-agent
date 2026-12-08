@@ -164,6 +164,72 @@ Hub comes later and will use the same marks.
 **Port locks.** While a run (plan or `runTest`) tests a port, other test runs and writes on it are refused (409 above);
 reads work. A plan run holds a port only while it tests that port; it waits up to 30 s for writes going on.
 
+## Alarms (since 0.18.0)
+The agent watches its masters and sensors with alarm rules, in plain code (no AI), every second, also while the
+Portal is closed. Rules and alarms live in `<data>/alarms/`: `rules/<id>.json`, `defaults.json`, `log/<alarmId>.json`
+(one file per alarm, rewritten while it changes), `revision.json` (a counter raised on every alarm change). Agent-level
+methods like the plan methods: on every master and on `/api/local/agent/methods/{method}`.
+
+**Rule format** (`schemaVersion` 1). Conditions joined by `match` (`all` = AND, `any` = OR); every condition names its
+sensor, so the format already holds rules over several sensors and several agents:
+```json
+{ "id": "ub6000-distance", "name": "UB6000 distance", "enabled": true, "severity": "warning", "match": "all",
+  "conditions": [ { "kind": "threshold",
+      "sensor": { "agentId": "…", "masterId": "<agent master GUID>", "master": "Comtrol 1", "port": 5,
+                  "vendorId": 1, "deviceId": 3147528, "serial": "40000123", "product": "UB6000", "location": "Hall 2" },
+      "value": { "name": "Distance", "bitOffset": 16, "bitLength": 16, "type": "uint", "unit": "mm", "gradient": null, "offset": null },
+      "above": 900, "clearBelow": 880, "for": "PT1M" } ],
+  "notify": ["anna@example.com"], "remindAfter": "PT4H", "createdBy": "Rahul", "savedAt": "…" }
+```
+- `kind`: `offline` (`for`, default 10 s), `threshold` (`above` or `below`, optional hysteresis `clearBelow`/`clearAbove`,
+  optional `for`), `deviceEvent` (`types` error/warning/notification, optional `codes`, optional `texts` {"0x5000": "…"} from
+  the IODD), `portProblem` (port events 0x1800–0x1813 and port status "portDiag" for 5 s).
+- `port` from 1. `value`: where the value sits in the input process data (IODD `bitOffset` from the last octet's lowest
+  bit, big-endian), `type` uint/int/float32/bool, then `gradient`/`offset`. The agent has no IODD: the Portal fills these in.
+- Durations ISO 8601 (`PT10S`); `for` at most 24 h, `remindAfter` at least 5 min (default 4 h).
+- Errors come back as 400 `{ errors: [{ path, message }] }` like plan errors.
+- **Only single-condition rules run now.** A rule with several conditions is stored and listed with `runnable: false` and
+  `problem` "Combined rules come later: …". When they come: conditions all on sensors of the **same agent** are
+  evaluated by that agent (same loop, no network in between); conditions on sensors of **different agents** are
+  evaluated by the Portal from the agents' alarms and values (an agent stores such a rule but does not check it,
+  `problem` "This rule's sensor is on another agent …").
+
+**Default rule** (`defaults.json`): offline + device error events for every sensor the agent has seen, severity error,
+can be switched off (`enabled`), with `notify`, `remindAfter` and `except` (sensors left out). A rule of the user for a
+sensor replaces the default for the same kind (a deviceEvent rule only when it watches errors and names no codes).
+
+**Detection.**
+- Sensor offline: the port does not communicate (no device, lost) for `for`; not within 30 s after the agent started.
+- Master offline (rule `master`, kind `masterOffline`, no port): the master session is not connected for 10 s. The
+  agent itself being offline is detected by the Portal.
+- Threshold: the inputs of every port a rule watches are read in each status round (`ProcessDataReadInputs`), not only
+  the streamed port; a value older than 30 s counts as unknown (no change of state).
+- Device events: `appears` starts, `disappears` clears; a single-shot event clears 15 min after it was last seen.
+- Port problems: port events and the port status, as above.
+
+**Lifecycle.** One alarm per problem (key `rule|kind|master|port[|code]`): `active` → `cleared`. A repeat while active
+raises `count` and `lastSeenAt` on the same alarm. `clearReason`: `resolved` (the problem ended), `ruleOff`, `ruleDeleted`.
+Acknowledging, reminders and e-mail are the Portal's (the agent has no mail).
+
+**Alarm record:** `alarmId`, `revision`, `ruleId`, `ruleName`, `severity`, `kind`, `key`, `state`, `clearReason`,
+`agentId`, `masterId`, `master`, `port`, `sensor`, `title`, `message`, `cause`, `check` (plain words: what happened, likely
+cause, first check), `startedAt`, `lastSeenAt`, `clearedAt`, `count`, `value`, `unit`, `eventCode`, `eventMode`, `notify`,
+`remindAfter`.
+
+| Method | Request | Response |
+|---|---|---|
+| `saveAlarmRule` | `{ rule }` (no id: from the name) | `{ rule: { rule, runnable, problem, text } }`; 400 with errors (also unknown master/port) |
+| `listAlarmRules` | `{}` | `{ defaults, defaultsText, rules: [{ rule, runnable, problem, text }] }` |
+| `getAlarmRule` | `{ id }` | `{ rule, runnable, problem, text }`, 404 |
+| `deleteAlarmRule` | `{ id }` | `{ deleted }`; 400 for `default`; its alarms clear (`ruleDeleted`) |
+| `setAlarmRuleEnabled` | `{ id, enabled }` (`default` = the default rule) | the rule; switched off: its alarms clear (`ruleOff`) |
+| `getAlarmDefaults` / `saveAlarmDefaults` | `{}` / `{ defaults }` | like `listAlarmRules` |
+| `listAlarms` | `{ afterRevision, limit (≤ 500, default 200), active? }` | `{ agentId, revision, alarms, more }`: changes after the cursor, oldest first |
+| `getAlarm` | `{ alarmId }` | the alarm, 404 |
+
+The Portal keeps `revision` as its cursor per agent; a `revision` below its cursor means the agent's data folder is new
+(read again from 0).
+
 ## Local API (HTTP on the agent's localhost address, no cloud)
 Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, every request needs the header `X-OneDevice-Key`. POST bodies must be `application/json` (blocks cross-site requests from browsers). Master id = the agent's master GUID (`masterId`).
 | Endpoint | Answer |
@@ -171,7 +237,7 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 | `GET /api/local/masters` | array of reports (same JSON as the twin's `oneDevice` property) |
 | `GET /api/local/masters/{id}` | one report, 404 when unknown |
 | `POST /api/local/masters/{id}/methods/{method}` | any direct method above, same request and response; `startProcessData`/`stopProcessData` only answer `streaming: true` |
-| `POST /api/local/agent/methods/{method}` | the agent-level methods (`savePlan` … `cancelRun`, `markUploaded`), same request and response (since 0.15.0) |
+| `POST /api/local/agent/methods/{method}` | the agent-level methods (`savePlan` … `cancelRun`, `markUploaded`, and since 0.18.0 the alarm methods), same request and response (since 0.15.0) |
 | `GET /api/local/masters/{id}/stream` | server-sent events: `data: {processData, portEvent or testProgress message}`, always on; ends when the master restarts (reconnect) |
 
 ## Registration with the Portal (HTTP, `Cloud:PortalUrl`, https only except localhost)
@@ -195,3 +261,8 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 - The local API has no user accounts: anyone on the PC who knows the key can read and write sensors.
 - The local `/stream` sends process data only on change, never a `keepAlive` repeat (only the cloud path has one), although local `startProcessData` answers `keepAliveSeconds`.
 - README "Cloud contract" table does not mention `startProcessData` / `stopProcessData`, the lease, or `keepAlive`.
+- Alarms: only rules with one condition are checked; combined rules (same agent here, across agents in the Portal) come later.
+- Alarms: no telemetry or stream message yet; the Portal polls `listAlarms` (local mode only). Alarms through IoT Hub come with the Azure deployment.
+- Alarms: threshold values are the raw process-data value times `gradient` plus `offset` as given in the rule; the unit is the user's text (DeviceDescriptor gives no process-data unit yet).
+- Alarms: the default rule names device events with the standard names (no IODD here); IODD event texts only in rules that carry `texts`.
+- Alarms: reading the inputs of watched ports in every status round costs one read per port and round; with many rules on a slow master this lengthens the round.

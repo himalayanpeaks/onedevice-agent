@@ -59,6 +59,8 @@ public sealed class MasterSession : IMasterSession
     private DateTimeOffset? _unansweredSince;
     private readonly HashSet<int> _dataStorageDisabled = [];
     private readonly Dictionary<int, PortMode> _portModes = new();
+    private readonly Dictionary<int, ProcessDataSample> _inputs = new();
+    private HashSet<int> _watched = [];
     private CancellationTokenSource? _monitorCts;
     private Task? _monitor;
 
@@ -128,6 +130,39 @@ public sealed class MasterSession : IMasterSession
     public PortMode GetPortMode(int port)
     {
         lock (_stateLock) return _portModes.GetValueOrDefault(port, PortMode.Operate);
+    }
+
+    /// <summary>Latest input process data of a port (streamed, polled by the HAL, or read for a watched port).</summary>
+    public ProcessDataSample? LatestInputs(int port)
+    {
+        lock (_stateLock) return _inputs.GetValueOrDefault(port);
+    }
+
+    /// <summary>Ports whose inputs the status loop reads in every round (alarm rules on their values).</summary>
+    public void WatchInputs(IReadOnlyCollection<int> ports)
+    {
+        lock (_stateLock) _watched = ports.ToHashSet();
+    }
+
+    private void RecordInputs(ProcessDataSample sample)
+    {
+        lock (_stateLock) _inputs[sample.Port] = sample;
+    }
+
+    /// <summary>Reads the selected port's input process data (the status loop selected it just before).</summary>
+    private void ReadWatchedInputs(int port)
+    {
+        try
+        {
+            var buffer = new byte[32];
+            var result = _hal.ProcessDataReadInputs(ref buffer, out var length, out _);
+            if (result != t_eInternal_Return_Codes.RETURN_OK || buffer == null || length == 0 || length > buffer.Length) return;
+            RecordInputs(new ProcessDataSample(port, buffer[..(int)length], null, _time.GetUtcNow()));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Reading the inputs of port {Port} failed", port);
+        }
     }
 
     /// <summary>Data Storage of the master for this port (on by default).</summary>
@@ -634,6 +669,10 @@ public sealed class MasterSession : IMasterSession
                 ev.Port, ev.Code, ev.Mode, ev.Type, ev.Instance, ev.LocalGenerated, ev.Sequence);
         }
 
+        // every port's latest inputs, for alarm rules (the HAL reports other ports while the status loop selects them)
+        if (e.ProcessData is { Length: > 0 } && IsConfiguredPort(e.ChannelNumber))
+            RecordInputs(new ProcessDataSample(e.ChannelNumber, (byte[])e.ProcessData.Clone(), e.IsProcessDataValid,
+                _time.GetUtcNow()));
         if (!e.ProcessDataChanged || e.ProcessData is not { Length: > 0 } || _streamingPort is not { } port) return;
         // Multi-port masters: the communication monitor selects the other ports in turn, and the HAL then polls (and
         // reports) their process data. Only the streamed port's data is process data of the stream.
@@ -782,6 +821,9 @@ public sealed class MasterSession : IMasterSession
                     }
 
                 if (reading.Communicating is not { } now) continue;
+                bool watched;
+                lock (_stateLock) watched = _watched.Contains(port);
+                if (now && watched) ReadWatchedInputs(port); // the port is still selected
                 var status = reading.SensorStatus;
                 bool? was;
                 uint? previousStatus;

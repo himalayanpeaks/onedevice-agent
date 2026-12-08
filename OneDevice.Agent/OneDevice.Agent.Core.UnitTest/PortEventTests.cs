@@ -116,6 +116,41 @@ public class PortEventTests
         Assert.True(f.Session.IsCommunicating(0));
     }
 
+    private delegate t_eInternal_Return_Codes ReadInputsCallback(ref byte[] data, out uint length, out uint status);
+
+    [Fact]
+    public async Task A_watched_port_has_its_inputs_read_in_every_status_round()
+    {
+        var f = new Fixture();
+        var reads = 0;
+        uint len, st;
+        f.Hal.Setup(h => h.ProcessDataReadInputs(ref It.Ref<byte[]>.IsAny, out len, out st))
+            .Returns(new ReadInputsCallback((ref byte[] data, out uint length, out uint status) =>
+            {
+                reads++;
+                data = [0x03, 0x84, 0, 0];
+                length = 2;
+                status = 0;
+                return t_eInternal_Return_Codes.RETURN_OK;
+            }));
+        await f.Session.ConnectAsync();
+        await f.Session.ProbePortsAsync();
+        await f.Session.PollCommunicationAsync();
+        Assert.Equal(0, reads); // not watched
+        Assert.Null(f.Session.LatestInputs(0));
+
+        f.Session.WatchInputs([0]);
+        await f.Session.PollCommunicationAsync();
+        Assert.Equal(1, reads);
+        var sample = f.Session.LatestInputs(0)!;
+        Assert.Equal([0x03, 0x84], sample.Data);
+        Assert.Equal(f.Time.GetUtcNow(), sample.Timestamp);
+
+        f.State = 0x00; // not communicating: nothing to read
+        await f.Session.PollCommunicationAsync();
+        Assert.Equal(1, reads);
+    }
+
     [Fact]
     public async Task Unknown_sensor_state_records_nothing()
     {

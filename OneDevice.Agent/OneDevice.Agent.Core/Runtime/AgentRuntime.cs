@@ -2,6 +2,7 @@
 using Microsoft.Extensions.Logging;
 using OneDevice.Master.CanOpen.Products;
 using OneDevice.Master.IoLink.Products;
+using OneDevice.Agent.Core.Alarms;
 using OneDevice.Agent.Core.Cloud;
 using OneDevice.Agent.Core.Configuration;
 using OneDevice.Agent.Core.Discovery;
@@ -107,8 +108,15 @@ public sealed class AgentRuntime(
             var planStore = new PlanStore(System.IO.Path.Combine(DataPath, "plans"));
             var scheduler = new PlanScheduler(planStore, queue, System.IO.Path.Combine(DataPath, "schedule.json"), time,
                 loggerFactory.CreateLogger<PlanScheduler>());
-            Plans = new PlanCommandHandler(planStore, queue, scheduler);
+            var alarms = new AlarmMonitor(new AlarmStore(System.IO.Path.Combine(DataPath, "alarms"), time),
+                () => Masters.Select(m => m.Session), _config.AgentId.Value.ToString(), time,
+                loggerFactory.CreateLogger<AlarmMonitor>());
+            Plans = new PlanCommandHandler(planStore, queue, scheduler)
+            {
+                Alarms = new AlarmCommandHandler(alarms, () => Masters.Select(m => m.Session))
+            };
             scheduler.Start();
+            alarms.Start();
             // Registered before the USB identity was stored: take it from the DPS registration id.
             var filled = _config.Masters.Where(MasterPortResolver.BackfillFromRegistration).ToList();
             foreach (var master in filled)
@@ -246,6 +254,7 @@ public sealed class AgentRuntime(
     {
         // The scheduler first (no new runs), then the runs: their running cases restore what they wrote while the
         // masters are still there.
+        if (Plans?.Alarms != null) await Plans.Alarms.Monitor.DisposeAsync().ConfigureAwait(false);
         if (Plans?.Scheduler != null) await Plans.Scheduler.DisposeAsync().ConfigureAwait(false);
         if (Runs != null) await Runs.DisposeAsync().ConfigureAwait(false);
         List<MasterRuntime> all;

@@ -33,6 +33,20 @@ public interface IMasterSession : IAsyncDisposable
     /// <summary>CANopen details of a node (NMT state, identity, TPDO mapping); null for IO-Link masters.</summary>
     CanOpenNodeInfo? GetCanOpenInfo(int port) => null;
 
+    /// <summary>
+    ///     Latest input process data of a port, whatever port is streamed (for alarm rules); null when none was seen.
+    ///     Only IO-Link masters keep it.
+    /// </summary>
+    ProcessDataSample? LatestInputs(int port) => null;
+
+    /// <summary>
+    ///     Ports whose input process data is read in every status round (alarm rules on their values), also when no
+    ///     process data is streamed. Replaces the previous set.
+    /// </summary>
+    void WatchInputs(IReadOnlyCollection<int> ports)
+    {
+    }
+
     /// <summary>Process data changed (at most once per telemetry interval).</summary>
     event EventHandler<ProcessDataSample>? ProcessDataChanged;
 
