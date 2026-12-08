@@ -70,10 +70,14 @@ public sealed record AlarmRecord
     public DateTimeOffset? ClearedAt { get; init; }
     public int Count { get; init; } = 1;
 
-    /// <summary>threshold: the value when the alarm started; the last value when it cleared.</summary>
+    /// <summary>threshold: the value when the alarm started, the last value when it cleared; in <see cref="Unit" /> (scaled as the IODD says).</summary>
     public double? Value { get; init; }
 
+    /// <summary>threshold: the IODD's unit symbol; null when the IODD gives none.</summary>
     public string? Unit { get; init; }
+
+    /// <summary>threshold: <see cref="Value" /> as the sensor sent it (not scaled).</summary>
+    public double? RawValue { get; init; }
 
     /// <summary>deviceEvent, portProblem: the IO-Link EventCode.</summary>
     public int? EventCode { get; init; }

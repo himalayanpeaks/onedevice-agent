@@ -94,11 +94,72 @@ public class AlarmTests
         Assert.Equal(expected, AlarmRules.Decode(new AlarmValue { Name = "v", BitOffset = offset, BitLength = length, Type = type }, data));
 
     [Fact]
-    public void Scaling_and_short_data()
+    public void Decode_gives_the_raw_value_and_scale_the_shown_one()
     {
         var value = new AlarmValue { Name = "p", BitOffset = 0, BitLength = 16, Type = "uint", Gradient = 0.1, Offset = -1 };
-        Assert.Equal(89, AlarmRules.Decode(value, [0x03, 0x84]));
+        Assert.Equal(900, AlarmRules.Decode(value, [0x03, 0x84]));
+        Assert.Equal(89, AlarmRules.Scale(value, 900), 9);
         Assert.Null(AlarmRules.Decode(value with { BitOffset = 8 }, [0x03, 0x84]));
+    }
+
+    [Fact]
+    public async Task A_scaled_threshold_compares_raw_and_shows_the_iodd_unit()
+    {
+        await using var bench = new Bench();
+        // the IODD says 0.1 cm per digit: 90 cm = raw 900, clear below 88 cm = raw 880
+        bench.SaveRule(DistanceRule() with
+        {
+            Conditions =
+            [
+                DistanceCondition() with
+                {
+                    Value = DistanceCondition().Value! with { Unit = "cm", Gradient = 0.1 },
+                    Display = new AlarmLimits { Above = 90, ClearBelow = 88 }
+                }
+            ]
+        });
+        bench.Session.Distance = 950;
+        bench.Check();
+        bench.Advance(61);
+        var alarm = Assert.Single(bench.Active());
+        Assert.Equal("Distance above 90 cm", alarm.Title);
+        Assert.Equal(95, alarm.Value!.Value, 9);
+        Assert.Equal(950, alarm.RawValue);
+        Assert.Equal("cm", alarm.Unit);
+        Assert.Contains("Distance is 95 cm, above the limit of 90 cm for 1 min", alarm.Message);
+
+        bench.Session.Distance = 885; // 88.5 cm: between the limits
+        bench.Advance(2);
+        Assert.Single(bench.Active());
+        bench.Session.Distance = 870;
+        bench.Advance(1);
+        Assert.Empty(bench.Active());
+    }
+
+    [Fact]
+    public void Texts_follow_the_shown_unit_also_with_a_negative_gradient_or_raw_values()
+    {
+        var c = DistanceCondition();
+        Assert.Equal("distance above 900 mm for 1 min, clear below 880 mm", AlarmText.Condition(c));
+
+        // no unit and no scaling in the IODD: raw
+        var raw = c with { Value = c.Value! with { Unit = null } };
+        Assert.Equal("distance above 900 (raw) for 1 min, clear below 880 (raw)", AlarmText.Condition(raw));
+
+        // gradient -1 (e.g. a level from a distance): raw below -50 is shown as above 50
+        var negative = c with
+        {
+            Value = c.Value! with { Gradient = -1 }, Above = null, ClearBelow = null, Below = -50, ClearAbove = -40, Display = null
+        };
+        Assert.Equal((true, 50d, (double?)40d), AlarmRules.Shown(negative));
+        Assert.Equal("distance above 50 mm for 1 min, clear below 40 mm", AlarmText.Condition(negative));
+    }
+
+    [Fact]
+    public void A_gradient_of_zero_is_refused()
+    {
+        var rule = DistanceRule() with { Conditions = [DistanceCondition() with { Value = DistanceCondition().Value! with { Gradient = 0 } }] };
+        Assert.Contains(AlarmRules.Validate(rule, (_, _) => null), e => e.Path.EndsWith("value.gradient"));
     }
 
     // ---- offline ----

@@ -177,15 +177,20 @@ sensor, so the format already holds rules over several sensors and several agent
   "conditions": [ { "kind": "threshold",
       "sensor": { "agentId": "…", "masterId": "<agent master GUID>", "master": "Comtrol 1", "port": 5,
                   "vendorId": 1, "deviceId": 3147528, "serial": "40000123", "product": "UB6000", "location": "Hall 2" },
-      "value": { "name": "Distance", "bitOffset": 16, "bitLength": 16, "type": "uint", "unit": "mm", "gradient": null, "offset": null },
-      "above": 900, "clearBelow": 880, "for": "PT1M" } ],
+      "value": { "name": "Distance", "bitOffset": 16, "bitLength": 16, "type": "uint", "unit": "mm", "gradient": 1, "offset": 0 },
+      "above": 900, "clearBelow": 880, "display": { "above": 900, "clearBelow": 880 }, "for": "PT1M" } ],
   "notify": ["anna@example.com"], "remindAfter": "PT4H", "createdBy": "Rahul", "savedAt": "…" }
 ```
 - `kind`: `offline` (`for`, default 10 s), `threshold` (`above` or `below`, optional hysteresis `clearBelow`/`clearAbove`,
   optional `for`), `deviceEvent` (`types` error/warning/notification, optional `codes`, optional `texts` {"0x5000": "…"} from
   the IODD), `portProblem` (port events 0x1800–0x1813 and port status "portDiag" for 5 s).
 - `port` from 1. `value`: where the value sits in the input process data (IODD `bitOffset` from the last octet's lowest
-  bit, big-endian), `type` uint/int/float32/bool, then `gradient`/`offset`. The agent has no IODD: the Portal fills these in.
+  bit, big-endian), `type` uint/int/float32/bool, and the IODD's unit symbol and scaling (`ProcessDataRefCollection`:
+  shown value = raw · `gradient` + `offset`; `gradient` must not be 0). The agent has no IODD: the Portal fills these in.
+- Threshold limits: `above`, `below`, `clearBelow`, `clearAbove` are **raw** values; the agent compares the raw value
+  with them. `display` holds the limits as the user entered them in the IODD's unit (texts only; without it the texts
+  scale the raw limits, a negative gradient turning above into below). Alarms carry `value` (scaled, in `unit`) and
+  `rawValue`. A value without unit and scaling in the IODD is shown as "900 (raw)".
 - Durations ISO 8601 (`PT10S`); `for` at most 24 h, `remindAfter` at least 5 min (default 4 h).
 - Errors come back as 400 `{ errors: [{ path, message }] }` like plan errors.
 - **Only single-condition rules run now.** A rule with several conditions is stored and listed with `runnable: false` and
@@ -213,7 +218,7 @@ Acknowledging, reminders and e-mail are the Portal's (the agent has no mail).
 
 **Alarm record:** `alarmId`, `revision`, `ruleId`, `ruleName`, `severity`, `kind`, `key`, `state`, `clearReason`,
 `agentId`, `masterId`, `master`, `port`, `sensor`, `title`, `message`, `cause`, `check` (plain words: what happened, likely
-cause, first check), `startedAt`, `lastSeenAt`, `clearedAt`, `count`, `value`, `unit`, `eventCode`, `eventMode`, `notify`,
+cause, first check), `startedAt`, `lastSeenAt`, `clearedAt`, `count`, `value`, `unit`, `rawValue`, `eventCode`, `eventMode`, `notify`,
 `remindAfter`.
 
 | Method | Request | Response |
@@ -263,6 +268,5 @@ Off unless `Agent:LocalApi:Enabled` is true. With `Agent:LocalApi:Key` set, ever
 - README "Cloud contract" table does not mention `startProcessData` / `stopProcessData`, the lease, or `keepAlive`.
 - Alarms: only rules with one condition are checked; combined rules (same agent here, across agents in the Portal) come later.
 - Alarms: no telemetry or stream message yet; the Portal polls `listAlarms` (local mode only). Alarms through IoT Hub come with the Azure deployment.
-- Alarms: threshold values are the raw process-data value times `gradient` plus `offset` as given in the rule; the unit is the user's text (DeviceDescriptor gives no process-data unit yet).
 - Alarms: the default rule names device events with the standard names (no IODD here); IODD event texts only in rules that carry `texts`.
 - Alarms: reading the inputs of watched ports in every status round costs one read per port and round; with many rules on a slow master this lengthens the round.

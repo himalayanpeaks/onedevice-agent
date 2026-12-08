@@ -362,25 +362,28 @@ public sealed class AlarmMonitor : IAsyncDisposable
         var sample = unit.Session.LatestInputs(unit.Port - 1);
         if (sample == null || now - sample.Timestamp > MaxInputAge || sample.IsValid == false ||
             unit.Session.IsCommunicating(unit.Port - 1) == false ||
-            AlarmRules.Decode(c.Value!, sample.Data) is not { } value)
+            AlarmRules.Decode(c.Value!, sample.Data) is not { } raw)
         {
             _pending.Remove(key); // no fresh value: hold the alarm as it is
             return;
         }
 
-        var over = c.Above is { } above ? value > above : value < c.Below!.Value;
-        var clear = c.Above is { } a ? value < (c.ClearBelow ?? a) : value > (c.ClearAbove ?? c.Below!.Value);
+        // raw against raw limits; the shown value (IODD unit) goes into the alarm
+        var value = AlarmRules.Scale(c.Value!, raw);
+        var over = c.Above is { } above ? raw > above : raw < c.Below!.Value;
+        var clear = c.Above is { } a ? raw < (c.ClearBelow ?? a) : raw > (c.ClearAbove ?? c.Below!.Value);
         if (over)
         {
             var since = _pending.TryGetValue(key, out var s) ? s : _pending[key] = now;
             if (!_active.ContainsKey(key) && now - since >= AlarmRules.For(c))
-                Raise(key, Template(unit) with { Value = value, Unit = c.Value!.Unit },
+                Raise(key, Template(unit) with { Value = value, RawValue = raw, Unit = c.Value!.Unit },
                     AlarmText.Threshold(SensorText(unit), c, value), since, now);
             return;
         }
 
         _pending.Remove(key);
-        if (clear && _active.TryGetValue(key, out var alarm)) Clear(alarm with { Value = value }, ClearReasons.Resolved, now);
+        if (clear && _active.TryGetValue(key, out var alarm))
+            Clear(alarm with { Value = value, RawValue = raw }, ClearReasons.Resolved, now);
     }
 
     private void CheckEvents(Unit unit, IEnumerable<PortEvent> events, DateTimeOffset now)

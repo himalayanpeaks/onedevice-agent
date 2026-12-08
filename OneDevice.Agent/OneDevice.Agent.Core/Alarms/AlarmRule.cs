@@ -49,8 +49,9 @@ public sealed record AlarmSensorRef
 
 /// <summary>
 ///     Where a value sits in the input process data and how to read it: the IODD's bit offset (counted from the last
-///     octet's lowest bit) and length, the type, and an optional scaling (value = raw · gradient + offset). The Portal
-///     fills it from the IODD, so the agent needs none.
+///     octet's lowest bit) and length, the type, and the IODD's unit and scaling (ProcessDataRefCollection: shown value
+///     = raw · gradient + offset). The Portal fills it from the IODD, so the agent needs none. The agent compares raw
+///     values; unit and scaling are for the texts only. No unit and no scaling: the value is shown as raw.
 /// </summary>
 public sealed record AlarmValue
 {
@@ -61,11 +62,22 @@ public sealed record AlarmValue
     /// <summary>uint, int, float32 or bool.</summary>
     public string Type { get; init; } = "uint";
 
+    /// <summary>The IODD's unit symbol (e.g. "mm"); null when the IODD gives none.</summary>
     public string? Unit { get; init; }
+
     public double? Gradient { get; init; }
     public double? Offset { get; init; }
 
     public static readonly string[] Types = ["uint", "int", "float32", "bool"];
+}
+
+/// <summary>A threshold's limits as the user entered them, in the IODD's unit (for the texts; the agent compares the raw limits).</summary>
+public sealed record AlarmLimits
+{
+    public double? Above { get; init; }
+    public double? Below { get; init; }
+    public double? ClearBelow { get; init; }
+    public double? ClearAbove { get; init; }
 }
 
 /// <summary>One condition of a rule.</summary>
@@ -77,7 +89,7 @@ public sealed record AlarmCondition
     /// <summary>threshold: the value watched.</summary>
     public AlarmValue? Value { get; init; }
 
-    /// <summary>threshold: active when the value is above this (or below <see cref="Below" />).</summary>
+    /// <summary>threshold: active when the raw value is above this (or below <see cref="Below" />).</summary>
     public double? Above { get; init; }
 
     public double? Below { get; init; }
@@ -87,6 +99,9 @@ public sealed record AlarmCondition
 
     /// <summary>threshold: an alarm below the limit clears when the value rises above this; default the limit.</summary>
     public double? ClearAbove { get; init; }
+
+    /// <summary>threshold: the limits in the IODD's unit, as entered (texts only); null: shown from the raw limits.</summary>
+    public AlarmLimits? Display { get; init; }
 
     /// <summary>offline, threshold: how long the problem must last (ISO 8601, e.g. PT1M); offline default 10 s, threshold 0.</summary>
     public string? For { get; init; }
@@ -259,6 +274,7 @@ public static class AlarmRules
                     if (value.BitLength is < 1 or > 64 || (value.Type == "float32" && value.BitLength != 32))
                         errors.Add(new PlanError($"{path}.value.bitLength", $"{value.BitLength} does not fit type {value.Type}"));
                     if (value.BitOffset < 0) errors.Add(new PlanError($"{path}.value.bitOffset", "must be 0 or more"));
+                    if (value.Gradient == 0) errors.Add(new PlanError($"{path}.value.gradient", "must not be 0"));
                 }
 
                 if (c.Above is null == c.Below is null)
@@ -285,8 +301,8 @@ public static class AlarmRules
     }
 
     /// <summary>
-    ///     Decodes a value from input process data: IODD bit offset (from the last octet's lowest bit) and length,
-    ///     big-endian as on the wire, then scaled. Null when the data is too short.
+    ///     Decodes the raw value from input process data: IODD bit offset (from the last octet's lowest bit) and
+    ///     length, big-endian as on the wire; not scaled (see <see cref="Scale" />). Null when the data is too short.
     /// </summary>
     public static double? Decode(AlarmValue value, byte[] data)
     {
@@ -309,7 +325,29 @@ public static class AlarmRules
             "bool" => raw != 0 ? 1 : 0,
             _ => raw
         };
-        return number * (value.Gradient ?? 1) + (value.Offset ?? 0);
+        return number;
+    }
+
+    /// <summary>The value as shown, in the IODD's unit: raw · gradient + offset.</summary>
+    public static double Scale(AlarmValue value, double raw) => raw * (value.Gradient ?? 1) + (value.Offset ?? 0);
+
+    /// <summary>The IODD gives neither unit nor scaling: values are shown as raw.</summary>
+    public static bool IsRaw(AlarmValue? value) =>
+        value == null || (string.IsNullOrWhiteSpace(value.Unit) && value.Gradient == null && value.Offset == null);
+
+    /// <summary>
+    ///     A threshold in the shown unit: direction, limit and clear value. From <see cref="AlarmCondition.Display" />
+    ///     when given, otherwise scaled from the raw limits (a negative gradient turns above into below).
+    /// </summary>
+    public static (bool Above, double Limit, double? Clear) Shown(AlarmCondition c)
+    {
+        if (c.Display is { } d && (d.Above ?? d.Below) is { } entered)
+            return (d.Above != null, entered, d.Above != null ? d.ClearBelow : d.ClearAbove);
+        var value = c.Value ?? new AlarmValue();
+        var rawAbove = c.Above != null;
+        var limit = Scale(value, c.Above ?? c.Below ?? 0);
+        var clear = (rawAbove ? c.ClearBelow : c.ClearAbove) is { } raw ? Scale(value, raw) : (double?)null;
+        return (rawAbove != value.Gradient < 0, limit, clear);
     }
 
     public static string Number(double value) => Math.Round(value, 6).ToString("0.######", CultureInfo.InvariantCulture);

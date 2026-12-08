@@ -101,8 +101,10 @@ public static class AlarmText
         return string.Join(" ", parts);
     }
 
-    private static string WithUnit(double value, string? unit) =>
-        unit is { Length: > 0 } ? $"{AlarmRules.Number(value)} {unit}" : AlarmRules.Number(value);
+    /// <summary>"900 mm"; "900" when the IODD gives scaling but no unit; "900 (raw)" when it gives neither.</summary>
+    public static string WithUnit(double value, AlarmValue? v) =>
+        AlarmRules.IsRaw(v) ? $"{AlarmRules.Number(value)} (raw)"
+        : v!.Unit is { Length: > 0 } unit ? $"{AlarmRules.Number(value)} {unit}" : AlarmRules.Number(value);
 
     /// <summary>A condition in plain words, without the sensor: "distance above 900 mm for 1 min, clear below 880 mm".</summary>
     public static string Condition(AlarmCondition c)
@@ -115,16 +117,11 @@ public static class AlarmText
             case ConditionKinds.Threshold:
             {
                 var name = (c.Value?.Name ?? "value").ToLowerInvariant();
-                var unit = c.Value?.Unit;
-                if (c.Above is { } above)
-                {
-                    var clear = c.ClearBelow is { } cb && cb != above ? $", clear below {WithUnit(cb, unit)}" : "";
-                    return $"{name} above {WithUnit(above, unit)}{forText}{clear}";
-                }
-
-                var below = c.Below ?? 0;
-                var clearAbove = c.ClearAbove is { } ca && ca != below ? $", clear above {WithUnit(ca, unit)}" : "";
-                return $"{name} below {WithUnit(below, unit)}{forText}{clearAbove}";
+                var (above, limit, clearAt) = AlarmRules.Shown(c);
+                var clear = clearAt is { } cv && cv != limit
+                    ? $", clear {(above ? "below" : "above")} {WithUnit(cv, c.Value)}"
+                    : "";
+                return $"{name} {(above ? "above" : "below")} {WithUnit(limit, c.Value)}{forText}{clear}";
             }
             case ConditionKinds.DeviceEvent:
             {
@@ -186,13 +183,11 @@ public static class AlarmText
     public static (string Title, string Message, string Cause, string Check) Threshold(string sensor, AlarmCondition c, double value)
     {
         var name = c.Value?.Name ?? "Value";
-        var unit = c.Value?.Unit;
-        var above = c.Above != null;
-        var limit = c.Above ?? c.Below ?? 0;
+        var (above, limit, _) = AlarmRules.Shown(c);
         var forText = AlarmRules.For(c) is { } f && f > TimeSpan.Zero ? $" for {Duration(f)}" : "";
         return (
-            $"{name} {(above ? "above" : "below")} {WithUnit(limit, unit)}",
-            $"{sensor}: {name} is {WithUnit(value, unit)}, {(above ? "above" : "below")} the limit of {WithUnit(limit, unit)}{forText}.",
+            $"{name} {(above ? "above" : "below")} {WithUnit(limit, c.Value)}",
+            $"{sensor}: {name} is {WithUnit(value, c.Value)}, {(above ? "above" : "below")} the limit of {WithUnit(limit, c.Value)}{forText}.",
             "The process value left its normal range (a change in the process, an object in front of the sensor, or a limit that does not fit).",
             "Look at the process at the sensor; if the value is normal there, check the sensor's mounting and the rule's limit.");
     }
